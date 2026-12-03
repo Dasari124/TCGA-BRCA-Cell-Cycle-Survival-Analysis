@@ -1,0 +1,3687 @@
+title: "TCGA-BRCA Kaplan-Meier Survival Analysis"
+subtitle: "Advanced Practice - Step 7B"
+date: "2026-11-20"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    self_contained: true
+
+```{r}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 9,
+  fig.height = 6,
+  fig.align = "center",
+  dpi = 150
+)
+
+if (!requireNamespace("survival", quietly = TRUE)) {
+  install.packages("survival")
+}
+
+library(survival)
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+output_dir <- file.path(
+  project_dir,
+  "Step7_Survival_Results"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+metadata <- readRDS(
+  file.path(
+    project_dir,
+    "Step3C_Results",
+    "TCGA_BRCA_final_sample_metadata.rds"
+  )
+)
+
+logCPM <- readRDS(
+  file.path(
+    project_dir,
+    "Step3D_Results",
+    "TCGA_BRCA_logCPM.rds"
+  )
+)
+
+stopifnot(
+  identical(
+    metadata$sample_id,
+    colnames(logCPM)
+  )
+)
+```
+
+
+# 1. Introduction
+
+This analysis evaluates overall survival in
+TCGA-BRCA patients according to PAM50 molecular
+subtype and selected cell cycle-related genes.
+
+Kaplan-Meier curves estimate survival probabilities
+while accounting for censored observations.
+
+The gene analyses are exploratory.
+
+# 2. Prepare Survival Data
+
+```{r prepare-survival}
+status <- tolower(trimws(
+  as.character(metadata$vital_status)
+))
+
+death_days <- as.numeric(
+  metadata$days_to_death
+)
+
+followup_days <- as.numeric(
+  metadata$days_to_last_follow_up
+)
+
+event <- rep(NA_integer_, nrow(metadata))
+
+event[status == "dead"] <- 1L
+event[status == "alive"] <- 0L
+
+time_days <- rep(
+  NA_real_,
+  nrow(metadata)
+)
+
+time_days[event == 1L] <-
+  death_days[event == 1L]
+
+time_days[event == 0L] <-
+  followup_days[event == 0L]
+
+valid <- !is.na(event) &
+  is.finite(time_days) &
+  time_days > 0
+
+# Save complete survival audit
+audit <- data.frame(
+  sample_id = metadata$sample_id,
+  PAM50 = metadata$PAM50,
+  event = event,
+  time_days = time_days,
+  valid = valid
+)
+
+write.csv(
+  audit,
+  file.path(
+    output_dir,
+    "Survival_Cohort_Audit.csv"
+  ),
+  row.names = FALSE
+)
+
+# Retain valid survival records
+dat <- data.frame(
+  sample_id = metadata$sample_id[valid],
+  PAM50 = metadata$PAM50[valid],
+  time_days = time_days[valid],
+  event = event[valid]
+)
+
+dat$PAM50 <- factor(
+  dat$PAM50,
+  levels = c(
+    "LumA", "LumB", "Her2", "Basal"
+  )
+)
+
+stopifnot(
+  nrow(dat) == 572,
+  sum(dat$event == 1) == 67,
+  !anyDuplicated(dat$sample_id)
+)
+
+cat("Valid patients:", nrow(dat), "\n")
+cat("Deaths:", sum(dat$event), "\n")
+cat("Censored:", sum(dat$event == 0), "\n")
+```
+
+# 3. Survival Data Summary
+
+```{r cohort-summary}
+survival_summary <- as.data.frame(
+  table(
+    PAM50 = dat$PAM50,
+    Event = dat$event
+  )
+)
+
+knitr::kable(
+  survival_summary,
+  caption = "Survival Events by PAM50 Subtype"
+)
+```
+
+# 4. Kaplan-Meier Survival by PAM50 Subtype
+
+```{r pam50-km}
+fit_subtype <- survival::survfit(
+  survival::Surv(
+    time_days, event
+  ) ~ PAM50,
+  data = dat
+)
+
+print(summary(fit_subtype)$table)
+
+saveRDS(
+  fit_subtype,
+  file.path(
+    output_dir,
+    "PAM50_KM_Fitted_Model.rds"
+  )
+)
+```
+
+## Figure 1. Overall Survival Across PAM50 Subtypes
+
+```{r pam50-figure, fig.cap="Kaplan-Meier overall survival curves by PAM50 subtype"}
+subtype_colours <- c(
+  "#3366CC",
+  "#E69F00",
+  "#009E73",
+  "#CC79A7"
+)
+
+plot(
+  fit_subtype,
+  col = subtype_colours,
+  lwd = 2,
+  mark.time = TRUE,
+  xscale = 365.25,
+  xlab = "Time (years)",
+  ylab = "Overall Survival Probability",
+  main = "TCGA-BRCA Overall Survival by PAM50"
+)
+
+legend(
+  "bottomleft",
+  legend = levels(dat$PAM50),
+  col = subtype_colours,
+  lwd = 2,
+  bty = "n"
+)
+```
+
+# 5. Log-Rank Test Across PAM50 Subtypes
+
+```{r pam50-logrank}
+subtype_test <- survival::survdiff(
+  survival::Surv(
+    time_days, event
+  ) ~ PAM50,
+  data = dat
+)
+
+subtype_p <- pchisq(
+  subtype_test$chisq,
+  df = length(subtype_test$n) - 1,
+  lower.tail = FALSE
+)
+
+cat(
+  "PAM50 log-rank p-value:",
+  format.pval(subtype_p, digits = 4),
+  "\n"
+)
+
+write.csv(
+  data.frame(
+    Test = "PAM50 Overall Log-Rank",
+    ChiSquare = subtype_test$chisq,
+    P_Value = subtype_p
+  ),
+  file.path(
+    output_dir,
+    "PAM50_LogRank_Result.csv"
+  ),
+  row.names = FALSE
+)
+```
+
+# 6. Select Cell Cycle-Related Genes
+
+The following genes were selected from the
+previous cell cycle differential expression
+analysis for exploratory survival assessment:
+
+- CCNE1
+- CDC20
+- AURKB
+- PLK1
+- FOXM1
+- HJURP
+
+The analyses use normalised log2-CPM expression.
+
+```{r select-genes}
+target_genes <- c(
+  CCNE1 = "ENSG00000105173",
+  CDC20 = "ENSG00000117399",
+  AURKB = "ENSG00000178999",
+  PLK1 = "ENSG00000166851",
+  FOXM1 = "ENSG00000111206",
+  HJURP = "ENSG00000123485"
+)
+
+# Strip Ensembl version suffixes
+clean_ids <- sub(
+  "\\.[0-9]+$",
+  "",
+  rownames(logCPM)
+)
+
+# Confirm exactly one expression row per target gene
+gene_indices <- vapply(
+  target_genes,
+  function(id) {
+
+    hits <- which(clean_ids == id)
+
+    if (length(hits) != 1) {
+      stop(
+        "Expected one expression row for ",
+        id,
+        "; found ", length(hits)
+      )
+    }
+
+    hits
+  },
+  integer(1)
+)
+
+gene_mapping <- data.frame(
+  Gene_Symbol = names(target_genes),
+  Ensembl_ID = rownames(logCPM)[gene_indices]
+)
+
+knitr::kable(
+  gene_mapping,
+  caption = "Selected Cell Cycle Genes"
+)
+```
+
+# 7. Kaplan-Meier Analysis of Selected Genes
+
+Patients are divided into high- and low-expression
+groups using the median expression value among
+patients with valid survival records.
+
+This predefined median split is exploratory;
+continuous-expression Cox regression is planned
+as a complementary analysis.
+
+```{r gene-survival, results='asis', fig.width=9, fig.height=6}
+km_results <- list()
+
+for (gene in names(target_genes)) {
+
+  cat(
+    "\n\n## Kaplan-Meier:",
+    gene,
+    "\n\n"
+  )
+
+  # Extract expression in survival-cohort order
+  expression <- as.numeric(
+    logCPM[
+      gene_indices[[gene]],
+      dat$sample_id
+    ]
+  )
+
+  stopifnot(
+    length(expression) == nrow(dat),
+    all(is.finite(expression))
+  )
+
+  gene_data <- dat
+
+  gene_data$Expression <- expression
+
+  cutoff <- median(
+    gene_data$Expression
+  )
+
+  gene_data$Expression_Group <- factor(
+    ifelse(
+      gene_data$Expression > cutoff,
+      "High",
+      "Low"
+    ),
+    levels = c("Low", "High")
+  )
+
+  group_table <- table(
+    gene_data$Expression_Group
+  )
+
+  if (any(group_table == 0)) {
+    warning(
+      "Skipping gene with empty expression group: ",
+      gene
+    )
+    next
+  }
+
+  # Fit Kaplan-Meier model
+  fit <- survival::survfit(
+    survival::Surv(
+      time_days, event
+    ) ~ Expression_Group,
+    data = gene_data
+  )
+
+  # Log-rank test
+  test <- survival::survdiff(
+    survival::Surv(
+      time_days, event
+    ) ~ Expression_Group,
+    data = gene_data
+  )
+
+  p_value <- pchisq(
+    test$chisq,
+    df = 1,
+    lower.tail = FALSE
+  )
+
+  events_low <- sum(
+    gene_data$event[
+      gene_data$Expression_Group == "Low"
+    ]
+  )
+
+  events_high <- sum(
+    gene_data$event[
+      gene_data$Expression_Group == "High"
+    ]
+  )
+
+  km_results[[gene]] <- data.frame(
+    Gene = gene,
+    N_Low = unname(group_table["Low"]),
+    N_High = unname(group_table["High"]),
+    Events_Low = events_low,
+    Events_High = events_high,
+    Median_LogCPM = cutoff,
+    LogRank_P = p_value
+  )
+
+  # Kaplan-Meier figure inside R Markdown
+  plot(
+    fit,
+    col = c("#2166AC", "#B2182B"),
+    lwd = 2,
+    mark.time = TRUE,
+    xscale = 365.25,
+    xlab = "Time (years)",
+    ylab = "Overall Survival Probability",
+    main = paste(
+      "Kaplan-Meier Survival:", gene
+    )
+  )
+
+  legend(
+    "bottomleft",
+    legend = c(
+      paste0("Low (n=", group_table["Low"], ")"),
+      paste0("High (n=", group_table["High"], ")")
+    ),
+    col = c("#2166AC", "#B2182B"),
+    lwd = 2,
+    bty = "n"
+  )
+
+  cat(
+    "\n\nLog-rank p-value:",
+    format.pval(p_value, digits = 4),
+    "\n\n"
+  )
+}
+```
+
+# 8. Gene-Level Survival Results
+
+The Benjamini-Hochberg procedure is applied
+across the six exploratory gene-level tests.
+
+```{r gene-survival-summary}
+if (length(km_results) == 0) {
+  stop("No gene-level survival results were generated.")
+}
+
+km_summary <- do.call(
+  rbind,
+  km_results
+)
+
+rownames(km_summary) <- NULL
+
+km_summary$FDR <- p.adjust(
+  km_summary$LogRank_P,
+  method = "BH"
+)
+
+# Save numerical values
+write.csv(
+  km_summary,
+  file.path(
+    output_dir,
+    "Selected_Genes_KM_Summary.csv"
+  ),
+  row.names = FALSE
+)
+
+# Format p-values for the report
+display_table <- km_summary
+
+display_table$LogRank_P <- format(
+  display_table$LogRank_P,
+  scientific = TRUE,
+  digits = 3
+)
+
+display_table$FDR <- format(
+  display_table$FDR,
+  scientific = TRUE,
+  digits = 3
+)
+
+knitr::kable(
+  display_table,
+  digits = 3,
+  row.names = FALSE,
+  caption = "Cell Cycle Gene Survival Analysis"
+)
+```
+
+# 9. Analysis Limitations
+
+Important limitations of this exploratory analysis:
+
+- There are only 67 observed death events.
+- The gene-level tests are unadjusted for age,
+  tumour stage and PAM50 subtype.
+- Median splitting loses expression information.
+- Selected genes were identified using the same
+  cohort, so the analyses are not independent
+  validation.
+- Survival associations do not establish
+  causality or clinical prognostic utility.
+
+A continuous-expression Cox analysis is needed
+to evaluate the results more rigorously.
+
+# 10. Reproducibility
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    output_dir,
+    "Step7_R_session_info.txt"
+  )
+)
+
+sessionInfo()
+```
+```{r}
+
+# ================================================
+# STEP 7: VERIFY KAPLAN-MEIER SURVIVAL RESULTS
+# ================================================
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+output_dir <- file.path(
+  project_dir,
+  "Step7_Survival_Results"
+)
+
+cat("\nSTEP 7 RESULTS FOLDER:\n")
+print(dir.exists(output_dir))
+
+if (dir.exists(output_dir)) {
+
+  cat("\nFILES AVAILABLE:\n")
+  print(list.files(output_dir))
+
+  # Check gene-level Kaplan-Meier results
+  km_file <- file.path(
+    output_dir,
+    "Selected_Genes_KM_Summary.csv"
+  )
+
+  if (file.exists(km_file)) {
+
+    km_results <- read.csv(km_file)
+
+    cat("\nGENE SURVIVAL RESULTS:\n")
+    print(km_results, row.names = FALSE)
+
+  } else {
+    cat("\nGene survival summary not found.\n")
+  }
+
+  # Check PAM50 log-rank results
+  pam50_file <- file.path(
+    output_dir,
+    "PAM50_LogRank_Result.csv"
+  )
+
+  if (file.exists(pam50_file)) {
+
+    pam50_results <- read.csv(pam50_file)
+
+    cat("\nPAM50 SURVIVAL RESULTS:\n")
+    print(pam50_results, row.names = FALSE)
+
+  } else {
+    cat("\nPAM50 log-rank result not found.\n")
+  }
+
+} else {
+
+  cat("\nStep 7 results folder does not exist.\n")
+  cat("Run the Kaplan-Meier R Markdown analysis.\n")
+}
+
+cat("\nSURVIVAL VERIFICATION COMPLETE\n")
+
+```
+```{r}
+
+
+# ============================================================
+# TCGA-BRCA: STAGE-ADJUSTED COX REGRESSION
+# Complete self-contained sensitivity analysis
+# R 4.5.0 | Windows 11
+# ============================================================
+
+library(survival)
+
+# ------------------------------------------------------------
+# STEP 1: Define project directories
+# ------------------------------------------------------------
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+pipeline_dir <- file.path(
+  project_dir,
+  "CompletePipeline_Results"
+)
+
+output_dir <- file.path(
+  pipeline_dir,
+  "Step10"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# ------------------------------------------------------------
+# STEP 2: Load saved metadata and expression
+# ------------------------------------------------------------
+
+metadata_file <- file.path(
+  pipeline_dir,
+  "Step02",
+  "Matched_Metadata.rds"
+)
+
+expression_file <- file.path(
+  pipeline_dir,
+  "Step03",
+  "TMM_Log2CPM.rds"
+)
+
+stopifnot(
+  file.exists(metadata_file),
+  file.exists(expression_file)
+)
+
+meta <- readRDS(metadata_file)
+logCPM <- readRDS(expression_file)
+
+# Check required metadata fields.
+required_columns <- c(
+  "sample_id",
+  "PAM50",
+  "vital_status",
+  "days_to_death",
+  "days_to_last_follow_up",
+  "age_years",
+  "stage"
+)
+
+stopifnot(
+  all(required_columns %in% names(meta))
+)
+
+# Check matching sample identifiers.
+stopifnot(
+  !anyDuplicated(meta$sample_id),
+  all(meta$sample_id %in% colnames(logCPM))
+)
+
+# Align expression columns with metadata.
+logCPM <- logCPM[
+  ,
+  meta$sample_id,
+  drop = FALSE
+]
+
+cat("\nDATA SUCCESSFULLY LOADED\n")
+
+cat(
+  "Metadata samples:",
+  nrow(meta),
+  "\nExpression genes:",
+  nrow(logCPM),
+  "\nExpression samples:",
+  ncol(logCPM),
+  "\n"
+)
+
+# ------------------------------------------------------------
+# STEP 3: Reconstruct overall survival information
+# ------------------------------------------------------------
+
+status <- tolower(
+  trimws(as.character(meta$vital_status))
+)
+
+# Death = 1; alive/censored = 0.
+event <- ifelse(
+  status == "dead",
+  1L,
+  ifelse(
+    status == "alive",
+    0L,
+    NA_integer_
+  )
+)
+
+# Obtain survival duration.
+time_days <- ifelse(
+  event == 1L,
+  as.numeric(meta$days_to_death),
+  as.numeric(meta$days_to_last_follow_up)
+)
+
+# Reconstruct survival dataset.
+surv_dat <- data.frame(
+  sample_id = meta$sample_id,
+  PAM50 = factor(
+    as.character(meta$PAM50),
+    levels = c(
+      "LumA",
+      "LumB",
+      "Her2",
+      "Basal"
+    )
+  ),
+  time_days = time_days,
+  event = event,
+  age_years = as.numeric(meta$age_years),
+  stage = as.character(meta$stage),
+  stringsAsFactors = FALSE
+)
+
+# Remove invalid overall-survival endpoints.
+valid_survival <- (
+  !is.na(surv_dat$event) &
+  is.finite(surv_dat$time_days) &
+  surv_dat$time_days > 0 &
+  !is.na(surv_dat$PAM50)
+)
+
+surv_dat <- surv_dat[
+  valid_survival,
+  ,
+  drop = FALSE
+]
+
+cat("\nSURVIVAL DATA VERIFICATION\n")
+
+cat(
+  "Valid patients:", nrow(surv_dat),
+  "\nDeaths:", sum(surv_dat$event),
+  "\nCensored:", sum(surv_dat$event == 0),
+  "\n"
+)
+
+# ------------------------------------------------------------
+# STEP 4: Standardise pathological stage
+# ------------------------------------------------------------
+
+stage <- toupper(
+  trimws(as.character(surv_dat$stage))
+)
+
+stage <- sub(
+  "^STAGE[[:space:]]*",
+  "",
+  stage
+)
+
+# Broad tumour stage classifications.
+stage_group <- ifelse(
+  grepl("^IV", stage),
+  "IV",
+  ifelse(
+    grepl("^III", stage),
+    "III",
+    ifelse(
+      grepl("^II", stage),
+      "II",
+      ifelse(
+        grepl("^I", stage),
+        "I",
+        NA_character_
+      )
+    )
+  )
+)
+
+surv_dat$stage_group <- stage_group
+
+# Keep stage- and age-complete cases.
+stage_dat <- surv_dat[
+  !is.na(surv_dat$stage_group) &
+  is.finite(surv_dat$age_years),
+  ,
+  drop = FALSE
+]
+
+# Combine early and advanced pathological stages.
+stage_dat$Stage_Group <- factor(
+  ifelse(
+    stage_dat$stage_group %in% c("III", "IV"),
+    "III_IV",
+    "I_II"
+  ),
+  levels = c(
+    "I_II",
+    "III_IV"
+  )
+)
+
+cat("\nCLINICAL STAGE DATA\n")
+
+cat(
+  "Complete cases:", nrow(stage_dat),
+  "\nDeath events:", sum(stage_dat$event),
+  "\n"
+)
+
+print(
+  table(
+    Stage = stage_dat$Stage_Group,
+    Event = stage_dat$event
+  )
+)
+
+if (
+  nrow(stage_dat) < 100 ||
+  sum(stage_dat$event) < 20 ||
+  any(table(stage_dat$Stage_Group) == 0)
+) {
+  stop(
+    "Insufficient data for stage-adjusted Cox regression."
+  )
+}
+
+# ------------------------------------------------------------
+# STEP 5: Identify six cell cycle genes
+# ------------------------------------------------------------
+
+target_genes <- c(
+  CCNE1 = "ENSG00000105173",
+  CDC20 = "ENSG00000117399",
+  AURKB = "ENSG00000178999",
+  PLK1  = "ENSG00000166851",
+  FOXM1 = "ENSG00000111206",
+  HJURP = "ENSG00000123485"
+)
+
+# Remove Ensembl version suffixes.
+clean_ids <- sub(
+  "\\.[0-9]+$",
+  "",
+  rownames(logCPM)
+)
+
+if (anyDuplicated(clean_ids)) {
+  stop("Duplicate Ensembl gene identifiers.")
+}
+
+gene_indices <- match(
+  target_genes,
+  clean_ids
+)
+
+if (anyNA(gene_indices)) {
+  stop(
+    "One or more target genes are missing from logCPM."
+  )
+}
+
+names(gene_indices) <- names(target_genes)
+
+# ------------------------------------------------------------
+# STEP 6: Fit stage-adjusted Cox models
+# ------------------------------------------------------------
+
+cox_results <- list()
+fitted_models <- list()
+
+for (gene in names(target_genes)) {
+
+  cat("\nANALYSING:", gene, "\n")
+
+  d <- stage_dat
+
+  # Retrieve continuous log2-CPM expression.
+  d$expression <- as.numeric(
+    logCPM[
+      gene_indices[[gene]],
+      d$sample_id
+    ]
+  )
+
+  # Confirm valid expression values.
+  if (any(!is.finite(d$expression))) {
+    stop(
+      "Invalid expression values for ", gene
+    )
+  }
+
+  # Model formula:
+  # Overall survival ~ gene expression
+  #                  + age
+  #                  + PAM50
+  #                  + pathological stage
+
+  model <- survival::coxph(
+    survival::Surv(time_days, event) ~
+      expression +
+      age_years +
+      PAM50 +
+      Stage_Group,
+    data = d,
+    ties = "efron",
+    x = TRUE,
+    model = TRUE
+  )
+
+  summary_model <- summary(model)
+
+  # Extract gene-expression coefficient.
+  beta <- summary_model$coefficients[
+    "expression",
+    "coef"
+  ]
+
+  se <- summary_model$coefficients[
+    "expression",
+    "se(coef)"
+  ]
+
+  p_value <- summary_model$coefficients[
+    "expression",
+    "Pr(>|z|)"
+  ]
+
+  # Proportional hazards diagnostics.
+  ph <- survival::cox.zph(model)
+
+  # Compile result.
+  result <- data.frame(
+    Gene = gene,
+    Patients = model$n,
+    Events = model$nevent,
+    HR = exp(beta),
+    CI_Lower = exp(beta - 1.96 * se),
+    CI_Upper = exp(beta + 1.96 * se),
+    P_Value = p_value,
+    PH_Gene_P = ph$table[
+      "expression",
+      "p"
+    ],
+    PH_Global_P = ph$table[
+      "GLOBAL",
+      "p"
+    ],
+    stringsAsFactors = FALSE
+  )
+
+  cox_results[[gene]] <- result
+  fitted_models[[gene]] <- model
+
+  cat(
+    "HR:", round(result$HR, 4),
+    "\nP-value:", signif(result$P_Value, 4),
+    "\n"
+  )
+}
+
+# ------------------------------------------------------------
+# STEP 7: Multiple-testing correction
+# ------------------------------------------------------------
+
+final_results <- do.call(
+  rbind,
+  cox_results
+)
+
+rownames(final_results) <- NULL
+
+final_results$FDR <- p.adjust(
+  final_results$P_Value,
+  method = "BH"
+)
+
+final_results$Significance <- ifelse(
+  final_results$FDR < 0.05,
+  "FDR_Significant",
+  "Not_Significant"
+)
+
+# ------------------------------------------------------------
+# STEP 8: Save all results
+# ------------------------------------------------------------
+
+write.csv(
+  final_results,
+  file.path(
+    output_dir,
+    "Stage_Adjusted_Cox_Sensitivity.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  fitted_models,
+  file.path(
+    output_dir,
+    "Stage_Adjusted_Cox_Models.rds"
+  )
+)
+
+# ------------------------------------------------------------
+# STEP 9: Display scientific results
+# ------------------------------------------------------------
+
+cat("\n========================================\n")
+cat("STAGE-ADJUSTED COX REGRESSION RESULTS\n")
+cat("========================================\n")
+
+print(
+  final_results,
+  row.names = FALSE
+)
+
+cat("\nFDR SIGNIFICANT GENES:\n")
+
+print(
+  final_results[
+    final_results$FDR < 0.05,
+    ,
+    drop = FALSE
+  ],
+  row.names = FALSE
+)
+
+# ------------------------------------------------------------
+# STEP 10: Verify exported files
+# ------------------------------------------------------------
+
+cat("\nSAVED FILES:\n")
+
+print(
+  list.files(
+    output_dir,
+    pattern = "Stage_Adjusted_Cox"
+  )
+)
+
+cat("\nANALYSIS COMPLETE\n")
+
+```
+```{r}
+
+# ====================================================
+# VERIFY GENE IDENTITIES BEFORE SURVIVAL MODELLING
+# ====================================================
+
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+
+mapped_symbols <- AnnotationDbi::mapIds(
+  org.Hs.eg.db,
+  keys = unname(target_genes),
+  keytype = "ENSEMBL",
+  column = "SYMBOL",
+  multiVals = "first"
+)
+
+gene_validation <- data.frame(
+  Expected_Gene = names(target_genes),
+  Ensembl_ID = unname(target_genes),
+  Mapped_Gene = unname(mapped_symbols),
+  stringsAsFactors = FALSE
+)
+
+gene_validation$Match <- (
+  !is.na(gene_validation$Mapped_Gene) &
+  gene_validation$Expected_Gene ==
+    gene_validation$Mapped_Gene
+)
+
+print(gene_validation, row.names = FALSE)
+
+if (!all(gene_validation$Match)) {
+  stop("Gene annotation mismatch. Review identifiers.")
+}
+
+# Check that both pathological stage groups have
+# sufficient observed events for meaningful modelling.
+
+stage_events <- table(
+  Stage = stage_dat$Stage_Group,
+  Event = stage_dat$event
+)
+
+print(stage_events)
+
+if (any(stage_events[, "1"] < 5)) {
+  warning(
+    "One stage group has fewer than five deaths. ",
+    "Interpret stage-adjusted models cautiously."
+  )
+}
+
+```
+
+```{r}
+exists("stage_dat")
+exists("logCPM")
+exists("gene_indices")
+```
+
+```{r}
+
+# =====================================================
+# RUN STAGE-ADJUSTED COX REGRESSION — STEPS 6 TO 10
+# =====================================================
+
+cox_results <- list()
+fitted_models <- list()
+
+for (gene in names(gene_indices)) {
+
+  d <- stage_dat
+
+  d$expression <- as.numeric(
+    logCPM[gene_indices[[gene]], d$sample_id]
+  )
+
+  model <- survival::coxph(
+    survival::Surv(time_days, event) ~
+      expression + age_years + PAM50 + Stage_Group,
+    data = d,
+    ties = "efron",
+    x = TRUE,
+    model = TRUE
+  )
+
+  sm <- summary(model)
+  ph <- survival::cox.zph(model)
+
+  beta <- sm$coefficients["expression", "coef"]
+  se <- sm$coefficients["expression", "se(coef)"]
+
+  cox_results[[gene]] <- data.frame(
+    Gene = gene,
+    Patients = model$n,
+    Events = model$nevent,
+    HR = exp(beta),
+    CI_Lower = exp(beta - 1.96 * se),
+    CI_Upper = exp(beta + 1.96 * se),
+    P_Value = sm$coefficients[
+      "expression", "Pr(>|z|)"
+    ],
+    PH_Gene_P = ph$table["expression", "p"],
+    PH_Global_P = ph$table["GLOBAL", "p"]
+  )
+
+  fitted_models[[gene]] <- model
+
+  cat("Completed:", gene, "\n")
+}
+
+final_results <- do.call(rbind, cox_results)
+rownames(final_results) <- NULL
+
+final_results$FDR <- p.adjust(
+  final_results$P_Value,
+  method = "BH"
+)
+
+final_results$Significance <- ifelse(
+  final_results$FDR < 0.05,
+  "FDR_Significant",
+  "Not_Significant"
+)
+
+write.csv(
+  final_results,
+  file.path(output_dir, "Stage_Adjusted_Cox_Sensitivity.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  fitted_models,
+  file.path(output_dir, "Stage_Adjusted_Cox_Models.rds")
+)
+
+cat("\nSTAGE-ADJUSTED COX REGRESSION RESULTS\n")
+
+print(final_results, row.names = FALSE)
+
+cat("\nFDR SIGNIFICANT GENES:\n")
+
+print(
+  final_results[
+    !is.na(final_results$FDR) &
+      final_results$FDR < 0.05,
+    ,
+    drop = FALSE
+  ],
+  row.names = FALSE
+)
+
+cat("\nANALYSIS COMPLETE\n")
+
+```
+
+---
+title: "TCGA-BRCA: Final Cox Regression Diagnostic Review"
+subtitle: "Proportional Hazards, Model Stability, Functional Form and Influence Diagnostics"
+date: "2026-11-20"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 9,
+  fig.height = 6,
+  fig.align = "center",
+  dpi = 150
+)
+
+library(survival)
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+step10_dir <- file.path(
+  project_dir,
+  "CompletePipeline_Results",
+  "Step10"
+)
+
+out_dir <- file.path(
+  step10_dir,
+  "Final_Diagnostic_Review"
+)
+
+dir.create(
+  out_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+model_file <- file.path(
+  step10_dir,
+  "Stage_Adjusted_Cox_Models.rds"
+)
+
+result_file <- file.path(
+  step10_dir,
+  "Stage_Adjusted_Cox_Sensitivity.csv"
+)
+
+stopifnot(
+  file.exists(model_file),
+  file.exists(result_file)
+)
+
+models <- readRDS(model_file)
+previous_results <- read.csv(result_file)
+
+genes <- c(
+  "CCNE1",
+  "CDC20",
+  "AURKB",
+  "PLK1",
+  "FOXM1",
+  "HJURP"
+)
+
+stopifnot(
+  all(genes %in% names(models)),
+  all(genes %in% previous_results$Gene)
+)
+
+models <- models[genes]
+
+stopifnot(
+  all(vapply(models, inherits, logical(1), "coxph"))
+)
+
+# Reconstruct the complete-case analysis data
+# from each fitted Cox model's stored model frame.
+#
+# This avoids relying on objects remaining in
+# the interactive RStudio environment.
+
+get_model_data <- function(fit) {
+
+  mf <- fit$model
+
+  if (is.null(mf)) {
+    stop("The Cox model has no saved model frame.")
+  }
+
+  response <- stats::model.response(mf)
+
+  if (
+    !inherits(response, "Surv") ||
+    attr(response, "type") != "right"
+  ) {
+    stop("Expected a right-censored survival endpoint.")
+  }
+
+  y <- as.matrix(response)
+
+  required <- c(
+    "expression",
+    "age_years",
+    "PAM50",
+    "Stage_Group"
+  )
+
+  if (!all(required %in% names(mf))) {
+    stop("Missing model covariates.")
+  }
+
+  d <- data.frame(
+    time_days = as.numeric(y[, 1]),
+    event = as.integer(y[, 2]),
+    expression = as.numeric(mf$expression),
+    age_years = as.numeric(mf$age_years),
+    PAM50 = mf$PAM50,
+    Stage_Group = mf$Stage_Group,
+    row.names = rownames(mf)
+  )
+
+  stopifnot(
+    nrow(d) == fit$n,
+    sum(d$event) == fit$nevent,
+    all(d$event %in% c(0L, 1L)),
+    all(is.finite(d$time_days)),
+    all(d$time_days > 0),
+    all(is.finite(d$expression)),
+    all(is.finite(d$age_years))
+  )
+
+  d
+}
+
+# Helper for safely writing results.
+save_csv <- function(x, name) {
+  write.csv(
+    x,
+    file.path(out_dir, name),
+    row.names = FALSE
+  )
+}
+
+# Helper for displaying report tables.
+report_table <- function(x, caption) {
+  knitr::kable(
+    x,
+    format = "html",
+    caption = caption,
+    digits = 4,
+    row.names = FALSE
+  )
+}
+
+# Draw a plot both within HTML and as a PNG.
+save_diagnostic_plot <- function(draw, filename) {
+
+  draw()
+
+  grDevices::png(
+    file.path(out_dir, filename),
+    width = 1400,
+    height = 950,
+    res = 160
+  )
+
+  tryCatch(
+    draw(),
+    finally = grDevices::dev.off()
+  )
+}
+```
+
+# 1. Model Integrity and Cohort Verification
+
+The first diagnostic confirms that all six fitted
+models use valid coefficients and the expected
+clinical data.
+
+```{r model-integrity}
+model_audit <- list()
+
+reference_data <- get_model_data(models[[1]])
+
+for (gene in genes) {
+
+  fit <- models[[gene]]
+  d <- get_model_data(fit)
+
+  # Check whether each model uses the same
+  # survival cohort in the same row order.
+  same_cohort <- (
+    identical(rownames(d), rownames(reference_data)) &&
+    identical(d$time_days, reference_data$time_days) &&
+    identical(d$event, reference_data$event)
+  )
+
+  # Check numerical stability of fitted coefficients.
+  beta <- stats::coef(fit)
+  covariance <- stats::vcov(fit)
+
+  numerical_ok <- (
+    all(is.finite(beta)) &&
+    all(is.finite(covariance)) &&
+    all(diag(covariance) > 0)
+  )
+
+  model_audit[[gene]] <- data.frame(
+    Gene = gene,
+    Patients = fit$n,
+    Events = fit$nevent,
+    Parameters = length(beta),
+    Same_Cohort = same_cohort,
+    Finite_Estimates = numerical_ok
+  )
+}
+
+model_audit <- do.call(rbind, model_audit)
+rownames(model_audit) <- NULL
+
+save_csv(
+  model_audit,
+  "01_Model_Integrity.csv"
+)
+
+report_table(
+  model_audit,
+  "Cox Model Integrity Audit"
+)
+```
+
+## Clinical-stage event distribution
+
+```{r stage-distribution}
+stage_tab <- as.data.frame(
+  table(
+    Stage = reference_data$Stage_Group,
+    Event = reference_data$event
+  )
+)
+
+names(stage_tab)[3] <- "Patients"
+
+save_csv(
+  stage_tab,
+  "02_Stage_Event_Distribution.csv"
+)
+
+report_table(
+  stage_tab,
+  "Clinical Stage and Recorded Death Events"
+)
+```
+
+# 2. Proportional Hazards Assumption
+
+The proportional hazards assumption is assessed
+using scaled Schoenfeld residuals.
+
+The analysis evaluates:
+
+- Continuous gene expression
+- Age
+- PAM50 subtype
+- Clinical stage
+- Global model proportional hazards
+
+A p-value below 0.05 suggests a possible violation.
+
+```{r proportional-hazards}
+ph_results <- list()
+ph_models <- list()
+
+for (gene in genes) {
+
+  fit <- models[[gene]]
+
+  ph <- survival::cox.zph(
+    fit,
+    transform = "km",
+    terms = TRUE,
+    singledf = FALSE,
+    global = TRUE
+  )
+
+  ph_models[[gene]] <- ph
+
+  tab <- as.data.frame(ph$table)
+
+  tab$Term <- rownames(tab)
+  tab$Gene <- gene
+
+  names(tab)[
+    names(tab) == "chisq"
+  ] <- "ChiSquare"
+
+  names(tab)[
+    names(tab) == "df"
+  ] <- "DF"
+
+  names(tab)[
+    names(tab) == "p"
+  ] <- "P_Value"
+
+  ph_results[[gene]] <- tab[
+    ,
+    c(
+      "Gene",
+      "Term",
+      "ChiSquare",
+      "DF",
+      "P_Value"
+    )
+  ]
+}
+
+ph_summary <- do.call(
+  rbind,
+  ph_results
+)
+
+rownames(ph_summary) <- NULL
+
+ph_summary$Diagnostic <- ifelse(
+  ph_summary$P_Value < 0.05,
+  "Potential_Violation",
+  "Not_Detected"
+)
+
+save_csv(
+  ph_summary,
+  "03_All_Proportional_Hazards_Tests.csv"
+)
+
+saveRDS(
+  ph_models,
+  file.path(
+    out_dir,
+    "Proportional_Hazards_Objects.rds"
+  )
+)
+
+report_table(
+  ph_summary,
+  "Complete Proportional Hazards Diagnostics"
+)
+```
+
+## 2.1 Schoenfeld residual plots for every gene
+
+The following six figures show the estimated
+gene-expression coefficient over transformed
+survival time.
+
+A reasonably horizontal fitted curve is
+consistent with proportional hazards.
+
+Strong temporal changes require further investigation.
+
+```{r gene-schoenfeld-plots}
+for (gene in genes) {
+
+  ph <- ph_models[[gene]]
+
+  draw <- function() {
+
+    plot(
+      ph,
+      var = "expression",
+      resid = TRUE,
+      se = TRUE,
+      main = paste(
+        "Schoenfeld Residuals:",
+        gene
+      )
+    )
+
+    # Reference: constant coefficient
+    abline(
+      h = unname(
+        coef(models[[gene]])["expression"]
+      ),
+      lty = 2,
+      col = "grey45"
+    )
+  }
+
+  save_diagnostic_plot(
+    draw,
+    paste0(
+      "PH_Gene_",
+      gene,
+      ".png"
+    )
+  )
+}
+```
+
+## 2.2 Examine the model with the smallest global PH p-value
+
+```{r detailed-ph-plots}
+global_results <- ph_summary[
+  ph_summary$Term == "GLOBAL",
+  ,
+  drop = FALSE
+]
+
+worst_gene <- global_results$Gene[
+  which.min(global_results$P_Value)
+]
+
+cat(
+  "Model selected for detailed PH inspection:",
+  worst_gene,
+  "\n"
+)
+
+ph <- ph_models[[worst_gene]]
+
+terms_to_plot <- intersect(
+  c(
+    "age_years",
+    "PAM50",
+    "Stage_Group"
+  ),
+  rownames(ph$table)
+)
+
+for (term in terms_to_plot) {
+
+  local({
+    current_term <- term
+
+    draw <- function() {
+      plot(
+        ph,
+        var = current_term,
+        resid = TRUE,
+        se = TRUE,
+        main = paste(
+          worst_gene,
+          "-",
+          current_term
+        )
+      )
+    }
+
+    save_diagnostic_plot(
+      draw,
+      paste0(
+        "Detailed_PH_",
+        worst_gene,
+        "_",
+        current_term,
+        ".png"
+      )
+    )
+  })
+}
+```
+
+# 3. Influential Observation Diagnostics
+
+DFBETAS estimate how strongly individual
+observations influence fitted regression coefficients.
+
+Deviance residuals provide a complementary
+screen for observations that are poorly
+represented by the model.
+
+The five largest absolute expression DFBETAS
+are reported for each gene.
+
+These are diagnostic rankings, not automatic
+grounds for excluding observations.
+
+```{r influence-diagnostics}
+influence_results <- list()
+influence_summary <- list()
+
+for (gene in genes) {
+
+  fit <- models[[gene]]
+  d <- get_model_data(fit)
+
+  dfbetas <- as.matrix(
+    stats::residuals(
+      fit,
+      type = "dfbetas"
+    )
+  )
+
+  if (is.null(colnames(dfbetas))) {
+    colnames(dfbetas) <- names(coef(fit))
+  }
+
+  if (!"expression" %in% colnames(dfbetas)) {
+    stop("Expression DFBETAS column not found.")
+  }
+
+  dev <- as.numeric(
+    stats::residuals(
+      fit,
+      type = "deviance"
+    )
+  )
+
+  stopifnot(
+    nrow(dfbetas) == nrow(d),
+    length(dev) == nrow(d)
+  )
+
+  all_obs <- data.frame(
+    Gene = gene,
+    Model_Row = rownames(d),
+    Expression_DFBETAS = as.numeric(
+      dfbetas[, "expression"]
+    ),
+    Deviance_Residual = dev,
+    Event = d$event,
+    Followup_Days = d$time_days
+  )
+
+  rank_ix <- order(
+    abs(all_obs$Expression_DFBETAS),
+    decreasing = TRUE
+  )
+
+  top <- head(
+    all_obs[rank_ix, , drop = FALSE],
+    5
+  )
+
+  influence_results[[gene]] <- top
+
+  influence_summary[[gene]] <- data.frame(
+    Gene = gene,
+    Max_Abs_DFBETAS = max(
+      abs(all_obs$Expression_DFBETAS)
+    ),
+    Max_Abs_Deviance = max(abs(dev))
+  )
+}
+
+influence_table <- do.call(
+  rbind,
+  influence_results
+)
+
+influence_overview <- do.call(
+  rbind,
+  influence_summary
+)
+
+rownames(influence_table) <- NULL
+rownames(influence_overview) <- NULL
+
+save_csv(
+  influence_table,
+  "04_Top_Influential_Observations.csv"
+)
+
+save_csv(
+  influence_overview,
+  "05_Influence_Summary.csv"
+)
+
+report_table(
+  influence_table,
+  "Top Five Influential Observations per Gene"
+)
+```
+
+## 3.1 Deviance residual plots
+
+```{r deviance-plots}
+for (gene in genes) {
+
+  fit <- models[[gene]]
+
+  lp <- as.numeric(
+    stats::predict(
+      fit,
+      type = "lp"
+    )
+  )
+
+  dev <- as.numeric(
+    stats::residuals(
+      fit,
+      type = "deviance"
+    )
+  )
+
+  draw <- function() {
+
+    plot(
+      lp,
+      dev,
+      pch = 16,
+      cex = 0.65,
+      col = grDevices::adjustcolor(
+        "#2166AC",
+        alpha.f = 0.5
+      ),
+      xlab = "Cox Linear Predictor",
+      ylab = "Deviance Residual",
+      main = paste(
+        "Deviance Residuals:",
+        gene
+      )
+    )
+
+    abline(
+      h = 0,
+      lty = 2,
+      col = "grey50"
+    )
+  }
+
+  save_diagnostic_plot(
+    draw,
+    paste0(
+      "Deviance_Residuals_",
+      gene,
+      ".png"
+    )
+  )
+}
+```
+
+# 4. Functional Form of Continuous Covariates
+
+The original models assume that gene expression
+and age have linear relationships with log hazard.
+
+Exploratory natural cubic spline models are
+compared against the original linear models.
+
+These comparisons check whether a more flexible
+relationship materially improves model fit.
+
+They are not intended for discovering new
+prognostic signatures.
+
+```{r functional-form}
+# Likelihood-ratio test for nested Cox models.
+compare_nested <- function(
+    linear_model,
+    flexible_model
+) {
+
+  ll0 <- logLik(linear_model)
+  ll1 <- logLik(flexible_model)
+
+  lr <- max(
+    0,
+    2 * (
+      as.numeric(ll1) -
+      as.numeric(ll0)
+    )
+  )
+
+  extra_df <- as.numeric(
+    attr(ll1, "df") -
+    attr(ll0, "df")
+  )
+
+  if (
+    !is.finite(extra_df) ||
+    extra_df <= 0
+  ) {
+    return(NA_real_)
+  }
+
+  stats::pchisq(
+    lr,
+    df = extra_df,
+    lower.tail = FALSE
+  )
+}
+
+nonlinearity_results <- list()
+
+for (gene in genes) {
+
+  d <- get_model_data(models[[gene]])
+
+  # Refit the original model using the saved data.
+  linear <- survival::coxph(
+    survival::Surv(time_days, event) ~
+      expression +
+      age_years +
+      PAM50 +
+      Stage_Group,
+    data = d,
+    ties = "efron"
+  )
+
+  # Check that the reconstructed model agrees
+  # with the original fitted model.
+  coef_difference <- max(
+    abs(
+      stats::coef(linear) -
+      stats::coef(models[[gene]])
+    )
+  )
+
+  # Flexible expression relationship.
+  flexible_expression <- tryCatch(
+    survival::coxph(
+      survival::Surv(time_days, event) ~
+        splines::ns(expression, df = 3) +
+        age_years +
+        PAM50 +
+        Stage_Group,
+      data = d,
+      ties = "efron"
+    ),
+    error = function(e) NULL
+  )
+
+  # Flexible age relationship.
+  flexible_age <- tryCatch(
+    survival::coxph(
+      survival::Surv(time_days, event) ~
+        expression +
+        splines::ns(age_years, df = 3) +
+        PAM50 +
+        Stage_Group,
+      data = d,
+      ties = "efron"
+    ),
+    error = function(e) NULL
+  )
+
+  expression_p <- if (
+    is.null(flexible_expression)
+  ) {
+    NA_real_
+  } else {
+    compare_nested(
+      linear,
+      flexible_expression
+    )
+  }
+
+  age_p <- if (
+    is.null(flexible_age)
+  ) {
+    NA_real_
+  } else {
+    compare_nested(
+      linear,
+      flexible_age
+    )
+  }
+
+  nonlinearity_results[[gene]] <- data.frame(
+    Gene = gene,
+    Refit_Max_Coefficient_Difference =
+      coef_difference,
+    Expression_Nonlinearity_P = expression_p,
+    Age_Nonlinearity_P = age_p
+  )
+}
+
+nonlinearity_table <- do.call(
+  rbind,
+  nonlinearity_results
+)
+
+rownames(nonlinearity_table) <- NULL
+
+# Adjust the six exploratory expression tests.
+nonlinearity_table$Expression_FDR <- p.adjust(
+  nonlinearity_table$Expression_Nonlinearity_P,
+  method = "BH"
+)
+
+# Adjust the six exploratory age tests.
+nonlinearity_table$Age_FDR <- p.adjust(
+  nonlinearity_table$Age_Nonlinearity_P,
+  method = "BH"
+)
+
+save_csv(
+  nonlinearity_table,
+  "06_Functional_Form_Checks.csv"
+)
+
+report_table(
+  nonlinearity_table,
+  "Exploratory Functional-Form Diagnostics"
+)
+```
+
+# 5. Final Diagnostic Summary
+
+```{r diagnostic-summary}
+# Count PH tests with p < 0.05.
+gene_ph_flags <- sum(
+  ph_summary$Term == "expression" &
+  ph_summary$P_Value < 0.05,
+  na.rm = TRUE
+)
+
+global_ph_flags <- sum(
+  ph_summary$Term == "GLOBAL" &
+  ph_summary$P_Value < 0.05,
+  na.rm = TRUE
+)
+
+other_ph_flags <- sum(
+  !ph_summary$Term %in% c(
+    "expression",
+    "GLOBAL"
+  ) &
+  ph_summary$P_Value < 0.05,
+  na.rm = TRUE
+)
+
+# Count exploratory functional-form findings.
+expression_nonlinearity_flags <- sum(
+  nonlinearity_table$Expression_FDR < 0.05,
+  na.rm = TRUE
+)
+
+age_nonlinearity_flags <- sum(
+  nonlinearity_table$Age_FDR < 0.05,
+  na.rm = TRUE
+)
+
+final_diagnostics <- data.frame(
+  Diagnostic = c(
+    "Number of models",
+    "Gene PH tests below 0.05",
+    "Global PH tests below 0.05",
+    "Other covariate PH tests below 0.05",
+    "Expression nonlinearity FDR below 0.05",
+    "Age nonlinearity FDR below 0.05",
+    "Models with non-finite estimates",
+    "Models with inconsistent cohorts"
+  ),
+  Result = c(
+    length(models),
+    gene_ph_flags,
+    global_ph_flags,
+    other_ph_flags,
+    expression_nonlinearity_flags,
+    age_nonlinearity_flags,
+    sum(!model_audit$Finite_Estimates),
+    sum(!model_audit$Same_Cohort)
+  )
+)
+
+save_csv(
+  final_diagnostics,
+  "07_Final_Diagnostic_Summary.csv"
+)
+
+report_table(
+  final_diagnostics,
+  "Final Cox Diagnostic Summary"
+)
+```
+
+# 6. Scientific Interpretation and Limitations
+
+The final diagnostic review evaluates the
+reliability of the stage-adjusted Cox
+proportional hazards analyses.
+
+A non-significant Schoenfeld residual test does
+not prove that proportional hazards hold.
+The time-varying coefficient plots must also
+be inspected for meaningful departures from
+a constant effect.
+
+The DFBETAS and deviance residual analyses
+identify observations warranting closer
+inspection. Unusual observations should not
+be removed merely because they affect the
+estimated coefficients.
+
+The functional-form comparisons assess whether
+natural spline models provide evidence against
+the assumed linear relationships of age and
+gene expression with log hazard.
+
+The number of observed deaths is limited,
+so flexible models and subgroup findings
+must be interpreted cautiously.
+
+The findings do not constitute external
+biomarker validation.
+
+# 7. Save Reproducibility Information
+
+```{r save-session}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    out_dir,
+    "Final_Diagnostic_Session_Info.txt"
+  )
+)
+
+cat(
+  "\nFINAL DIAGNOSTIC OUTPUT FOLDER:\n",
+  out_dir,
+  "\n"
+)
+
+cat(
+  "\nFILES CREATED:\n"
+)
+
+print(
+  list.files(out_dir)
+)
+
+sessionInfo()
+
+```
+
+
+```{r}
+
+# ============================================================
+# TCGA-BRCA: REVISED COX REGRESSION
+# Stage-stratified baseline hazards + nonlinear age
+# Final sensitivity analysis
+# ============================================================
+
+library(survival)
+library(splines)
+
+# ------------------------------------------------------------
+# 1. Load previously validated fitted models
+# ------------------------------------------------------------
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+input_dir <- file.path(
+  project_dir,
+  "CompletePipeline_Results",
+  "Step10"
+)
+
+output_dir <- file.path(
+  input_dir,
+  "Corrected_Cox_Models"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+model_file <- file.path(
+  input_dir,
+  "Stage_Adjusted_Cox_Models.rds"
+)
+
+stopifnot(file.exists(model_file))
+
+original_models <- readRDS(model_file)
+
+genes <- c(
+  "CCNE1", "CDC20", "AURKB",
+  "PLK1", "FOXM1", "HJURP"
+)
+
+stopifnot(
+  all(genes %in% names(original_models))
+)
+
+# ------------------------------------------------------------
+# 2. Recover the original analysis population
+# ------------------------------------------------------------
+
+get_cox_data <- function(fit) {
+
+  mf <- fit$model
+
+  if (is.null(mf)) {
+    stop("Original model frame was not saved.")
+  }
+
+  response <- stats::model.response(mf)
+
+  if (!inherits(response, "Surv")) {
+    stop("Invalid survival response.")
+  }
+
+  y <- as.matrix(response)
+
+  if (ncol(y) != 2L) {
+    stop("Expected right-censored survival data.")
+  }
+
+  data.frame(
+    time_days = as.numeric(y[, 1]),
+    event = as.integer(y[, 2]),
+    expression = as.numeric(mf$expression),
+    age_years = as.numeric(mf$age_years),
+    PAM50 = mf$PAM50,
+    Stage_Group = mf$Stage_Group
+  )
+}
+
+# ------------------------------------------------------------
+# 3. Fit revised models
+# ------------------------------------------------------------
+
+results <- list()
+corrected_models <- list()
+corrected_ph <- list()
+
+for (gene in genes) {
+
+  cat("\nANALYSING:", gene, "\n")
+
+  d <- get_cox_data(original_models[[gene]])
+
+  stopifnot(
+    nrow(d) == 562,
+    sum(d$event) == 63,
+    all(is.finite(d$expression)),
+    all(is.finite(d$age_years)),
+    all(is.finite(d$time_days)),
+    all(d$time_days > 0),
+    !anyNA(d$PAM50),
+    !anyNA(d$Stage_Group)
+  )
+
+  # Baseline comparison:
+  # Stage stratified, age represented linearly.
+
+  model_linear <- survival::coxph(
+    survival::Surv(time_days, event) ~
+      expression +
+      age_years +
+      PAM50 +
+      strata(Stage_Group),
+    data = d,
+    ties = "efron",
+    x = TRUE,
+    model = TRUE
+  )
+
+  # Corrected sensitivity model:
+  # Allow separate baseline hazards by stage
+  # and a nonlinear relationship for age.
+
+  model_corrected <- survival::coxph(
+    survival::Surv(time_days, event) ~
+      expression +
+      splines::ns(age_years, df = 3) +
+      PAM50 +
+      strata(Stage_Group),
+    data = d,
+    ties = "efron",
+    x = TRUE,
+    model = TRUE
+  )
+
+  sm <- summary(model_corrected)
+
+  beta <- sm$coefficients[
+    "expression", "coef"
+  ]
+
+  se <- sm$coefficients[
+    "expression", "se(coef)"
+  ]
+
+  p_value <- sm$coefficients[
+    "expression", "Pr(>|z|)"
+  ]
+
+  # Proportional hazards diagnostics for
+  # the revised model.
+
+  ph <- survival::cox.zph(
+    model_corrected,
+    transform = "km",
+    terms = TRUE,
+    global = TRUE
+  )
+
+  # Compare linear age with spline age,
+  # while keeping the stage stratification fixed.
+
+  ll_linear <- logLik(model_linear)
+  ll_spline <- logLik(model_corrected)
+
+  lr_stat <- max(
+    0,
+    2 * (
+      as.numeric(ll_spline) -
+      as.numeric(ll_linear)
+    )
+  )
+
+  lr_df <- as.numeric(
+    attr(ll_spline, "df") -
+    attr(ll_linear, "df")
+  )
+
+  age_spline_p <- if (lr_df > 0) {
+    pchisq(
+      lr_stat,
+      df = lr_df,
+      lower.tail = FALSE
+    )
+  } else {
+    NA_real_
+  }
+
+  results[[gene]] <- data.frame(
+    Gene = gene,
+    Patients = model_corrected$n,
+    Events = model_corrected$nevent,
+    HR = exp(beta),
+    CI_Lower = exp(beta - 1.96 * se),
+    CI_Upper = exp(beta + 1.96 * se),
+    P_Value = p_value,
+    PH_Gene_P = ph$table[
+      "expression", "p"
+    ],
+    PH_Global_P = ph$table[
+      "GLOBAL", "p"
+    ],
+    Age_Spline_LRT_P = age_spline_p
+  )
+
+  corrected_models[[gene]] <- model_corrected
+  corrected_ph[[gene]] <- ph
+
+  cat(
+    "HR:", round(exp(beta), 4),
+    "| p:", signif(p_value, 4),
+    "| global PH p:",
+    signif(ph$table["GLOBAL", "p"], 4),
+    "\n"
+  )
+}
+
+# ------------------------------------------------------------
+# 4. Apply multiple-testing correction
+# ------------------------------------------------------------
+
+corrected_results <- do.call(
+  rbind,
+  results
+)
+
+rownames(corrected_results) <- NULL
+
+corrected_results$FDR <- p.adjust(
+  corrected_results$P_Value,
+  method = "BH"
+)
+
+corrected_results$Age_Spline_FDR <- p.adjust(
+  corrected_results$Age_Spline_LRT_P,
+  method = "BH"
+)
+
+corrected_results$Significance <- ifelse(
+  corrected_results$FDR < 0.05,
+  "FDR_Significant",
+  "Not_Significant"
+)
+
+# ------------------------------------------------------------
+# 5. Save numerical outputs and models
+# ------------------------------------------------------------
+
+write.csv(
+  corrected_results,
+  file.path(
+    output_dir,
+    "Corrected_Cox_Results.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  corrected_models,
+  file.path(
+    output_dir,
+    "Corrected_Cox_Fitted_Models.rds"
+  )
+)
+
+saveRDS(
+  corrected_ph,
+  file.path(
+    output_dir,
+    "Corrected_Cox_PH_Diagnostics.rds"
+  )
+)
+
+# ------------------------------------------------------------
+# 6. Detailed PH results for every model term
+# ------------------------------------------------------------
+
+ph_tables <- lapply(genes, function(gene) {
+
+  tab <- as.data.frame(
+    corrected_ph[[gene]]$table
+  )
+
+  tab$Term <- rownames(tab)
+  tab$Gene <- gene
+
+  names(tab)[names(tab) == "p"] <- "P_Value"
+
+  tab[
+    ,
+    c("Gene", "Term", "P_Value"),
+    drop = FALSE
+  ]
+})
+
+ph_summary <- do.call(
+  rbind,
+  ph_tables
+)
+
+rownames(ph_summary) <- NULL
+
+write.csv(
+  ph_summary,
+  file.path(
+    output_dir,
+    "Corrected_Cox_All_PH_Tests.csv"
+  ),
+  row.names = FALSE
+)
+
+# ------------------------------------------------------------
+# 7. Generate Schoenfeld residual plots
+# ------------------------------------------------------------
+
+for (gene in genes) {
+
+  grDevices::png(
+    filename = file.path(
+      output_dir,
+      paste0(
+        "Corrected_PH_",
+        gene,
+        ".png"
+      )
+    ),
+    width = 1400,
+    height = 950,
+    res = 160
+  )
+
+  plot(
+    corrected_ph[[gene]],
+    var = "expression",
+    resid = TRUE,
+    se = TRUE,
+    main = paste(
+      "Revised Cox Model:",
+      gene
+    )
+  )
+
+  grDevices::dev.off()
+}
+
+# ------------------------------------------------------------
+# 8. Display final results
+# ------------------------------------------------------------
+
+cat("\n======================================\n")
+cat("CORRECTED COX REGRESSION RESULTS\n")
+cat("======================================\n")
+
+print(
+  corrected_results,
+  row.names = FALSE
+)
+
+cat("\nCORRECTED PROPORTIONAL HAZARDS TESTS\n")
+
+print(
+  ph_summary,
+  row.names = FALSE
+)
+
+cat("\nFDR-SIGNIFICANT GENE ASSOCIATIONS:\n")
+
+print(
+  corrected_results[
+    !is.na(corrected_results$FDR) &
+      corrected_results$FDR < 0.05,
+    ,
+    drop = FALSE
+  ],
+  row.names = FALSE
+)
+
+cat("\nSAVED OUTPUT FILES:\n")
+print(list.files(output_dir))
+
+cat("\nCORRECTED COX ANALYSIS COMPLETE\n")
+
+# ============================================================
+# TCGA-BRCA: REVISED COX REGRESSION
+# Stage-stratified baseline hazards + nonlinear age
+# Final sensitivity analysis
+# ============================================================
+
+library(survival)
+library(splines)
+
+# ------------------------------------------------------------
+# 1. Load previously validated fitted models
+# ------------------------------------------------------------
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+input_dir <- file.path(
+  project_dir,
+  "CompletePipeline_Results",
+  "Step10"
+)
+
+output_dir <- file.path(
+  input_dir,
+  "Corrected_Cox_Models"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+model_file <- file.path(
+  input_dir,
+  "Stage_Adjusted_Cox_Models.rds"
+)
+
+stopifnot(file.exists(model_file))
+
+original_models <- readRDS(model_file)
+
+genes <- c(
+  "CCNE1", "CDC20", "AURKB",
+  "PLK1", "FOXM1", "HJURP"
+)
+
+stopifnot(
+  all(genes %in% names(original_models))
+)
+
+# ------------------------------------------------------------
+# 2. Recover the original analysis population
+# ------------------------------------------------------------
+
+get_cox_data <- function(fit) {
+
+  mf <- fit$model
+
+  if (is.null(mf)) {
+    stop("Original model frame was not saved.")
+  }
+
+  response <- stats::model.response(mf)
+
+  if (!inherits(response, "Surv")) {
+    stop("Invalid survival response.")
+  }
+
+  y <- as.matrix(response)
+
+  if (ncol(y) != 2L) {
+    stop("Expected right-censored survival data.")
+  }
+
+  data.frame(
+    time_days = as.numeric(y[, 1]),
+    event = as.integer(y[, 2]),
+    expression = as.numeric(mf$expression),
+    age_years = as.numeric(mf$age_years),
+    PAM50 = mf$PAM50,
+    Stage_Group = mf$Stage_Group
+  )
+}
+
+# ------------------------------------------------------------
+# 3. Fit revised models
+# ------------------------------------------------------------
+
+results <- list()
+corrected_models <- list()
+corrected_ph <- list()
+
+for (gene in genes) {
+
+  cat("\nANALYSING:", gene, "\n")
+
+  d <- get_cox_data(original_models[[gene]])
+
+  stopifnot(
+    nrow(d) == 562,
+    sum(d$event) == 63,
+    all(is.finite(d$expression)),
+    all(is.finite(d$age_years)),
+    all(is.finite(d$time_days)),
+    all(d$time_days > 0),
+    !anyNA(d$PAM50),
+    !anyNA(d$Stage_Group)
+  )
+
+  # Baseline comparison:
+  # Stage stratified, age represented linearly.
+
+  model_linear <- survival::coxph(
+    survival::Surv(time_days, event) ~
+      expression +
+      age_years +
+      PAM50 +
+      strata(Stage_Group),
+    data = d,
+    ties = "efron",
+    x = TRUE,
+    model = TRUE
+  )
+
+  # Corrected sensitivity model:
+  # Allow separate baseline hazards by stage
+  # and a nonlinear relationship for age.
+
+  model_corrected <- survival::coxph(
+    survival::Surv(time_days, event) ~
+      expression +
+      splines::ns(age_years, df = 3) +
+      PAM50 +
+      strata(Stage_Group),
+    data = d,
+    ties = "efron",
+    x = TRUE,
+    model = TRUE
+  )
+
+  sm <- summary(model_corrected)
+
+  beta <- sm$coefficients[
+    "expression", "coef"
+  ]
+
+  se <- sm$coefficients[
+    "expression", "se(coef)"
+  ]
+
+  p_value <- sm$coefficients[
+    "expression", "Pr(>|z|)"
+  ]
+
+  # Proportional hazards diagnostics for
+  # the revised model.
+
+  ph <- survival::cox.zph(
+    model_corrected,
+    transform = "km",
+    terms = TRUE,
+    global = TRUE
+  )
+
+  # Compare linear age with spline age,
+  # while keeping the stage stratification fixed.
+
+  ll_linear <- logLik(model_linear)
+  ll_spline <- logLik(model_corrected)
+
+  lr_stat <- max(
+    0,
+    2 * (
+      as.numeric(ll_spline) -
+      as.numeric(ll_linear)
+    )
+  )
+
+  lr_df <- as.numeric(
+    attr(ll_spline, "df") -
+    attr(ll_linear, "df")
+  )
+
+  age_spline_p <- if (lr_df > 0) {
+    pchisq(
+      lr_stat,
+      df = lr_df,
+      lower.tail = FALSE
+    )
+  } else {
+    NA_real_
+  }
+
+  results[[gene]] <- data.frame(
+    Gene = gene,
+    Patients = model_corrected$n,
+    Events = model_corrected$nevent,
+    HR = exp(beta),
+    CI_Lower = exp(beta - 1.96 * se),
+    CI_Upper = exp(beta + 1.96 * se),
+    P_Value = p_value,
+    PH_Gene_P = ph$table[
+      "expression", "p"
+    ],
+    PH_Global_P = ph$table[
+      "GLOBAL", "p"
+    ],
+    Age_Spline_LRT_P = age_spline_p
+  )
+
+  corrected_models[[gene]] <- model_corrected
+  corrected_ph[[gene]] <- ph
+
+  cat(
+    "HR:", round(exp(beta), 4),
+    "| p:", signif(p_value, 4),
+    "| global PH p:",
+    signif(ph$table["GLOBAL", "p"], 4),
+    "\n"
+  )
+}
+
+# ------------------------------------------------------------
+# 4. Apply multiple-testing correction
+# ------------------------------------------------------------
+
+corrected_results <- do.call(
+  rbind,
+  results
+)
+
+rownames(corrected_results) <- NULL
+
+corrected_results$FDR <- p.adjust(
+  corrected_results$P_Value,
+  method = "BH"
+)
+
+corrected_results$Age_Spline_FDR <- p.adjust(
+  corrected_results$Age_Spline_LRT_P,
+  method = "BH"
+)
+
+corrected_results$Significance <- ifelse(
+  corrected_results$FDR < 0.05,
+  "FDR_Significant",
+  "Not_Significant"
+)
+
+# ------------------------------------------------------------
+# 5. Save numerical outputs and models
+# ------------------------------------------------------------
+
+write.csv(
+  corrected_results,
+  file.path(
+    output_dir,
+    "Corrected_Cox_Results.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  corrected_models,
+  file.path(
+    output_dir,
+    "Corrected_Cox_Fitted_Models.rds"
+  )
+)
+
+saveRDS(
+  corrected_ph,
+  file.path(
+    output_dir,
+    "Corrected_Cox_PH_Diagnostics.rds"
+  )
+)
+
+# ------------------------------------------------------------
+# 6. Detailed PH results for every model term
+# ------------------------------------------------------------
+
+ph_tables <- lapply(genes, function(gene) {
+
+  tab <- as.data.frame(
+    corrected_ph[[gene]]$table
+  )
+
+  tab$Term <- rownames(tab)
+  tab$Gene <- gene
+
+  names(tab)[names(tab) == "p"] <- "P_Value"
+
+  tab[
+    ,
+    c("Gene", "Term", "P_Value"),
+    drop = FALSE
+  ]
+})
+
+ph_summary <- do.call(
+  rbind,
+  ph_tables
+)
+
+rownames(ph_summary) <- NULL
+
+write.csv(
+  ph_summary,
+  file.path(
+    output_dir,
+    "Corrected_Cox_All_PH_Tests.csv"
+  ),
+  row.names = FALSE
+)
+
+# ------------------------------------------------------------
+# 7. Generate Schoenfeld residual plots
+# ------------------------------------------------------------
+
+for (gene in genes) {
+
+  grDevices::png(
+    filename = file.path(
+      output_dir,
+      paste0(
+        "Corrected_PH_",
+        gene,
+        ".png"
+      )
+    ),
+    width = 1400,
+    height = 950,
+    res = 160
+  )
+
+  plot(
+    corrected_ph[[gene]],
+    var = "expression",
+    resid = TRUE,
+    se = TRUE,
+    main = paste(
+      "Revised Cox Model:",
+      gene
+    )
+  )
+
+  grDevices::dev.off()
+}
+
+# ------------------------------------------------------------
+# 8. Display final results
+# ------------------------------------------------------------
+
+cat("\n======================================\n")
+cat("CORRECTED COX REGRESSION RESULTS\n")
+cat("======================================\n")
+
+print(
+  corrected_results,
+  row.names = FALSE
+)
+
+cat("\nCORRECTED PROPORTIONAL HAZARDS TESTS\n")
+
+print(
+  ph_summary,
+  row.names = FALSE
+)
+
+cat("\nFDR-SIGNIFICANT GENE ASSOCIATIONS:\n")
+
+print(
+  corrected_results[
+    !is.na(corrected_results$FDR) &
+      corrected_results$FDR < 0.05,
+    ,
+    drop = FALSE
+  ],
+  row.names = FALSE
+)
+
+cat("\nSAVED OUTPUT FILES:\n")
+print(list.files(output_dir))
+
+cat("\nCORRECTED COX ANALYSIS COMPLETE\n")
+
+```
+
+```{r}
+
+# ============================================================
+# TCGA-BRCA
+# STEP 11: FINAL INFLUENCE SENSITIVITY VALIDATION
+#
+# Six cell cycle genes:
+# CCNE1, CDC20, AURKB, PLK1, FOXM1, HJURP
+#
+# Uses corrected Cox models:
+# - Stage-stratified baseline hazards
+# - Natural cubic spline adjustment for age
+# - PAM50 subtype adjustment
+#
+# R 4.5.0 | Windows
+# ============================================================
+
+library(survival)
+library(splines)
+
+# ------------------------------------------------------------
+# STEP 11.1: PROJECT PATHS
+# ------------------------------------------------------------
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+step10_dir <- file.path(
+  project_dir,
+  "CompletePipeline_Results",
+  "Step10"
+)
+
+corrected_dir <- file.path(
+  step10_dir,
+  "Corrected_Cox_Models"
+)
+
+output_dir <- file.path(
+  step10_dir,
+  "Step11_Final_Validation"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+original_file <- file.path(
+  step10_dir,
+  "Stage_Adjusted_Cox_Models.rds"
+)
+
+corrected_file <- file.path(
+  corrected_dir,
+  "Corrected_Cox_Fitted_Models.rds"
+)
+
+results_file <- file.path(
+  corrected_dir,
+  "Corrected_Cox_Results.csv"
+)
+
+stopifnot(
+  file.exists(original_file),
+  file.exists(corrected_file),
+  file.exists(results_file)
+)
+
+original_models <- readRDS(original_file)
+corrected_models <- readRDS(corrected_file)
+corrected_results <- read.csv(results_file)
+
+genes <- c(
+  "CCNE1",
+  "CDC20",
+  "AURKB",
+  "PLK1",
+  "FOXM1",
+  "HJURP"
+)
+
+stopifnot(
+  all(genes %in% names(original_models)),
+  all(genes %in% names(corrected_models)),
+  all(genes %in% corrected_results$Gene)
+)
+
+cat("\nSTEP 11 INPUT FILES VERIFIED\n")
+
+# ------------------------------------------------------------
+# STEP 11.2: RECOVER VALIDATED SURVIVAL DATA
+# ------------------------------------------------------------
+
+# Recover source data from the original stage-adjusted
+# models, which saved age and stage as direct covariates.
+
+get_analysis_data <- function(fit) {
+
+  mf <- fit$model
+
+  if (is.null(mf)) {
+    stop("Missing saved model frame.")
+  }
+
+  y <- stats::model.response(mf)
+
+  if (
+    !inherits(y, "Surv") ||
+    attr(y, "type") != "right"
+  ) {
+    stop("Expected right-censored survival data.")
+  }
+
+  y <- as.matrix(y)
+
+  required <- c(
+    "expression",
+    "age_years",
+    "PAM50",
+    "Stage_Group"
+  )
+
+  stopifnot(
+    all(required %in% names(mf))
+  )
+
+  d <- data.frame(
+    Model_Row = rownames(mf),
+    time_days = as.numeric(y[, 1]),
+    event = as.integer(y[, 2]),
+    expression = as.numeric(mf$expression),
+    age_years = as.numeric(mf$age_years),
+    PAM50 = mf$PAM50,
+    Stage_Group = mf$Stage_Group
+  )
+
+  stopifnot(
+    nrow(d) == fit$n,
+    sum(d$event) == fit$nevent,
+    all(d$event %in% c(0L, 1L)),
+    all(is.finite(d$time_days)),
+    all(d$time_days > 0),
+    all(is.finite(d$expression)),
+    all(is.finite(d$age_years)),
+    !anyNA(d$PAM50),
+    !anyNA(d$Stage_Group)
+  )
+
+  d
+}
+
+# ------------------------------------------------------------
+# STEP 11.3: PREPARE OUTPUT OBJECTS
+# ------------------------------------------------------------
+
+influence_tables <- list()
+leave_one_out_tables <- list()
+summary_tables <- list()
+ph_tables <- list()
+
+# Inspect the five largest expression DFBETAS.
+top_n <- 5L
+
+# Exploratory review threshold:
+# An absolute change of 0.20 in log(HR).
+# This is a practical flag, not a formal statistical test.
+review_threshold <- 0.20
+
+# ------------------------------------------------------------
+# STEP 11.4: REVIEW ALL SIX CORRECTED MODELS
+# ------------------------------------------------------------
+
+for (gene in genes) {
+
+  cat("\n====================================\n")
+  cat("ANALYSING:", gene, "\n")
+  cat("====================================\n")
+
+  # Recover the original complete-case cohort.
+  d <- get_analysis_data(
+    original_models[[gene]]
+  )
+
+  stopifnot(
+    nrow(d) == 562,
+    sum(d$event) == 63
+  )
+
+  # ----------------------------------------------------------
+  # Keep age spline basis fixed when deleting observations.
+  #
+  # Otherwise, refitting the spline on different patients
+  # could change the knots and affect the comparison.
+  # ----------------------------------------------------------
+
+  age_basis <- splines::ns(
+    d$age_years,
+    df = 3
+  )
+
+  d$AgeSpline1 <- age_basis[, 1]
+  d$AgeSpline2 <- age_basis[, 2]
+  d$AgeSpline3 <- age_basis[, 3]
+
+  # This formula is equivalent to the corrected model,
+  # with the spline basis explicitly represented.
+
+  model_formula <- survival::Surv(
+    time_days,
+    event
+  ) ~
+    expression +
+    AgeSpline1 +
+    AgeSpline2 +
+    AgeSpline3 +
+    PAM50 +
+    strata(Stage_Group)
+
+  # ----------------------------------------------------------
+  # Reproduce corrected model estimates.
+  # ----------------------------------------------------------
+
+  reference_fit <- survival::coxph(
+    formula = model_formula,
+    data = d,
+    ties = "efron",
+    x = TRUE,
+    model = TRUE
+  )
+
+  saved_fit <- corrected_models[[gene]]
+
+  reference_beta <- unname(
+    stats::coef(reference_fit)["expression"]
+  )
+
+  saved_beta <- unname(
+    stats::coef(saved_fit)["expression"]
+  )
+
+  coefficient_difference <- abs(
+    reference_beta - saved_beta
+  )
+
+  cat(
+    "Coefficient reproduction difference:",
+    signif(coefficient_difference, 5),
+    "\n"
+  )
+
+  # Confirm the recovered model reproduces
+  # the previously saved corrected estimate.
+
+  if (
+    !is.finite(coefficient_difference) ||
+    coefficient_difference > 1e-5
+  ) {
+    stop(
+      "Corrected model reproduction failed for ",
+      gene
+    )
+  }
+
+  full_hr <- exp(reference_beta)
+
+  full_p <- summary(
+    reference_fit
+  )$coefficients[
+    "expression",
+    "Pr(>|z|)"
+  ]
+
+  # ----------------------------------------------------------
+  # STEP 11.5: CALCULATE INFLUENCE DIAGNOSTICS
+  # ----------------------------------------------------------
+
+  dfbetas <- as.matrix(
+    stats::residuals(
+      reference_fit,
+      type = "dfbetas"
+    )
+  )
+
+  stopifnot(
+    "expression" %in% colnames(dfbetas)
+  )
+
+  gene_dfbetas <- as.numeric(
+    dfbetas[, "expression"]
+  )
+
+  deviance_residuals <- as.numeric(
+    stats::residuals(
+      reference_fit,
+      type = "deviance"
+    )
+  )
+
+  stopifnot(
+    length(gene_dfbetas) == nrow(d),
+    length(deviance_residuals) == nrow(d),
+    all(is.finite(gene_dfbetas)),
+    all(is.finite(deviance_residuals))
+  )
+
+  # Rank observations by absolute influence.
+  influence_rank <- order(
+    abs(gene_dfbetas),
+    decreasing = TRUE
+  )
+
+  top_indices <- head(
+    influence_rank,
+    top_n
+  )
+
+  top_influence <- data.frame(
+    Gene = gene,
+    Model_Row = d$Model_Row[top_indices],
+    Event = d$event[top_indices],
+    Followup_Days = d$time_days[top_indices],
+    Expression = d$expression[top_indices],
+    Expression_DFBETAS =
+      gene_dfbetas[top_indices],
+    Deviance_Residual =
+      deviance_residuals[top_indices]
+  )
+
+  influence_tables[[gene]] <- top_influence
+
+  cat(
+    "Maximum absolute expression DFBETAS:",
+    round(max(abs(gene_dfbetas)), 4),
+    "\n"
+  )
+
+  # ----------------------------------------------------------
+  # STEP 11.6: LEAVE-ONE-OUT COX REFITTING
+  # ----------------------------------------------------------
+
+  sensitivity_results <- list()
+
+  for (j in seq_along(top_indices)) {
+
+    i <- top_indices[j]
+
+    # Omit ONE influential observation at a time.
+    # This is a diagnostic procedure, not permanent
+    # removal from the research dataset.
+
+    d_reduced <- d[-i, , drop = FALSE]
+
+    refit <- tryCatch(
+      survival::coxph(
+        formula = model_formula,
+        data = d_reduced,
+        ties = "efron"
+      ),
+      error = function(e) {
+        message(
+          gene,
+          " - refit failed: ",
+          conditionMessage(e)
+        )
+        NULL
+      }
+    )
+
+    if (is.null(refit)) {
+
+      sensitivity_results[[j]] <- data.frame(
+        Gene = gene,
+        Removed_Model_Row = d$Model_Row[i],
+        Removed_Event = d$event[i],
+        Full_HR = full_hr,
+        Refit_HR = NA_real_,
+        Refit_P = NA_real_,
+        Abs_LogHR_Change = NA_real_,
+        Percent_HR_Change = NA_real_,
+        Status = "Refit_Failed"
+      )
+
+      next
+    }
+
+    beta_refit <- unname(
+      stats::coef(refit)["expression"]
+    )
+
+    hr_refit <- exp(beta_refit)
+
+    p_refit <- summary(
+      refit
+    )$coefficients[
+      "expression",
+      "Pr(>|z|)"
+    ]
+
+    abs_loghr_change <- abs(
+      beta_refit - reference_beta
+    )
+
+    percent_change <- 100 * (
+      hr_refit / full_hr - 1
+    )
+
+    sensitivity_results[[j]] <- data.frame(
+      Gene = gene,
+      Removed_Model_Row = d$Model_Row[i],
+      Removed_Event = d$event[i],
+      Full_HR = full_hr,
+      Refit_HR = hr_refit,
+      Refit_P = p_refit,
+      Abs_LogHR_Change = abs_loghr_change,
+      Percent_HR_Change = percent_change,
+      Status = "Completed"
+    )
+  }
+
+  sensitivity_table <- do.call(
+    rbind,
+    sensitivity_results
+  )
+
+  leave_one_out_tables[[gene]] <- sensitivity_table
+
+  # ----------------------------------------------------------
+  # STEP 11.7: SUMMARISE THE SENSITIVITY RESULTS
+  # ----------------------------------------------------------
+
+  valid_refits <- sensitivity_table[
+    sensitivity_table$Status == "Completed" &
+      is.finite(sensitivity_table$Refit_HR),
+    ,
+    drop = FALSE
+  ]
+
+  max_shift <- if (nrow(valid_refits) > 0) {
+    max(valid_refits$Abs_LogHR_Change)
+  } else {
+    NA_real_
+  }
+
+  min_hr <- if (nrow(valid_refits) > 0) {
+    min(valid_refits$Refit_HR)
+  } else {
+    NA_real_
+  }
+
+  max_hr <- if (nrow(valid_refits) > 0) {
+    max(valid_refits$Refit_HR)
+  } else {
+    NA_real_
+  }
+
+  influence_flag <- if (
+    !is.finite(max_shift)
+  ) {
+    "Incomplete"
+  } else if (
+    max_shift >= review_threshold
+  ) {
+    "Review_Influence"
+  } else {
+    "No_Large_Shift_Detected"
+  }
+
+  # Get FDR from the previously corrected analysis.
+  previous_fdr <- corrected_results$FDR[
+    match(gene, corrected_results$Gene)
+  ]
+
+  summary_tables[[gene]] <- data.frame(
+    Gene = gene,
+    Patients = reference_fit$n,
+    Events = reference_fit$nevent,
+    Original_HR = full_hr,
+    Original_P = full_p,
+    Original_FDR = previous_fdr,
+    Max_Abs_DFBETAS = max(abs(gene_dfbetas)),
+    Min_Leave1_HR = min_hr,
+    Max_Leave1_HR = max_hr,
+    Max_Abs_LogHR_Shift = max_shift,
+    Influence_Review = influence_flag
+  )
+
+  # ----------------------------------------------------------
+  # STEP 11.8: RECHECK PROPORTIONAL HAZARDS
+  # ----------------------------------------------------------
+
+  ph <- survival::cox.zph(
+    saved_fit,
+    transform = "km",
+    terms = TRUE,
+    global = TRUE
+  )
+
+  ph_tables[[gene]] <- data.frame(
+    Gene = gene,
+    Gene_PH_P = unname(
+      ph$table["expression", "p"]
+    ),
+    Global_PH_P = unname(
+      ph$table["GLOBAL", "p"]
+    )
+  )
+
+  # ----------------------------------------------------------
+  # STEP 11.9: SAVE GENE INFLUENCE PLOT
+  # ----------------------------------------------------------
+
+  grDevices::png(
+    file.path(
+      output_dir,
+      paste0(
+        "Influence_DFBETAS_",
+        gene,
+        ".png"
+      )
+    ),
+    width = 1400,
+    height = 900,
+    res = 160
+  )
+
+  plot(
+    seq_along(gene_dfbetas),
+    gene_dfbetas,
+    pch = 16,
+    cex = 0.65,
+    col = "steelblue",
+    xlab = "Observation number",
+    ylab = "Expression DFBETAS",
+    main = paste(
+      "Influence Diagnostics:",
+      gene
+    )
+  )
+
+  abline(
+    h = 0,
+    lty = 2,
+    col = "grey40"
+  )
+
+  points(
+    top_indices,
+    gene_dfbetas[top_indices],
+    pch = 19,
+    col = "red"
+  )
+
+  grDevices::dev.off()
+
+  # ----------------------------------------------------------
+  # STEP 11.10: SAVE CORRECTED SCHOENFELD PLOT
+  # ----------------------------------------------------------
+
+  grDevices::png(
+    file.path(
+      output_dir,
+      paste0(
+        "Corrected_Schoenfeld_",
+        gene,
+        ".png"
+      )
+    ),
+    width = 1400,
+    height = 900,
+    res = 160
+  )
+
+  plot(
+    ph,
+    var = "expression",
+    resid = TRUE,
+    se = TRUE,
+    main = paste(
+      "Corrected Cox PH Diagnostic:",
+      gene
+    )
+  )
+
+  grDevices::dev.off()
+
+  cat("Influence review:", influence_flag, "\n")
+  cat("Completed:", gene, "\n")
+}
+
+# ------------------------------------------------------------
+# STEP 11.11: COMBINE ALL RESULTS
+# ------------------------------------------------------------
+
+influence_table <- do.call(
+  rbind,
+  influence_tables
+)
+
+leave_one_out_table <- do.call(
+  rbind,
+  leave_one_out_tables
+)
+
+final_summary <- do.call(
+  rbind,
+  summary_tables
+)
+
+ph_summary <- do.call(
+  rbind,
+  ph_tables
+)
+
+rownames(influence_table) <- NULL
+rownames(leave_one_out_table) <- NULL
+rownames(final_summary) <- NULL
+rownames(ph_summary) <- NULL
+
+# ------------------------------------------------------------
+# STEP 11.12: EXPORT ALL TABLES
+# ------------------------------------------------------------
+
+write.csv(
+  influence_table,
+  file.path(
+    output_dir,
+    "Step11_Influential_Observations.csv"
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  leave_one_out_table,
+  file.path(
+    output_dir,
+    "Step11_Leave_One_Out_Results.csv"
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  final_summary,
+  file.path(
+    output_dir,
+    "Step11_Final_Influence_Summary.csv"
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  ph_summary,
+  file.path(
+    output_dir,
+    "Step11_Corrected_PH_Summary.csv"
+  ),
+  row.names = FALSE
+)
+
+# ------------------------------------------------------------
+# STEP 11.13: FINAL QUALITY-CONTROL SUMMARY
+# ------------------------------------------------------------
+
+cat("\n========================================\n")
+cat("STEP 11: FINAL INFLUENCE SUMMARY\n")
+cat("========================================\n")
+
+print(
+  final_summary,
+  row.names = FALSE,
+  digits = 5
+)
+
+cat("\n========================================\n")
+cat("CORRECTED PROPORTIONAL HAZARDS TESTS\n")
+cat("========================================\n")
+
+print(
+  ph_summary,
+  row.names = FALSE,
+  digits = 5
+)
+
+cat("\n========================================\n")
+cat("SENSITIVITY ANALYSIS AUDIT\n")
+cat("========================================\n")
+
+cat(
+  "Genes evaluated:",
+  length(genes),
+  "\n"
+)
+
+cat(
+  "Leave-one-out refits attempted:",
+  nrow(leave_one_out_table),
+  "\n"
+)
+
+cat(
+  "Successful refits:",
+  sum(leave_one_out_table$Status == "Completed"),
+  "\n"
+)
+
+cat(
+  "Models flagged for influence review:",
+  sum(
+    final_summary$Influence_Review ==
+      "Review_Influence"
+  ),
+  "\n"
+)
+
+cat(
+  "FDR-significant genes in original corrected models:",
+  sum(
+    corrected_results$FDR < 0.05,
+    na.rm = TRUE
+  ),
+  "\n"
+)
+
+# ------------------------------------------------------------
+# STEP 11.14: SAVE REPRODUCIBILITY INFORMATION
+# ------------------------------------------------------------
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    output_dir,
+    "Step11_Session_Info.txt"
+  )
+)
+
+cat("\n========================================\n")
+cat("SAVED OUTPUT FILES\n")
+cat("========================================\n")
+
+print(list.files(output_dir))
+
+cat("\nSTEP 11 ANALYSIS COMPLETE\n")
+
+```
+

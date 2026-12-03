@@ -1,0 +1,31 @@
+"Comparison","Database","ID","Description","Count","p.adjust"
+"Basal_vs_LumA","GO_BP","GO:0007218","neuropeptide signaling pathway",47,5.84551481762926e-09
+"Basal_vs_LumA","GO_BP","GO:0010817","regulation of hormone levels",172,1.03284278619737e-07
+"Basal_vs_LumA","GO_BP","GO:0003341","cilium movement",93,1.03284278619737e-07
+"Basal_vs_LumA","GO_BP","GO:0019730","antimicrobial humoral response",64,4.34579608454937e-07
+"Basal_vs_LumA","GO_BP","GO:0031424","keratinization",29,8.36622892371182e-07
+"Basal_vs_LumA","GO_BP","GO:0006959","humoral immune response",93,1.83587853283729e-06
+"Basal_vs_LumA","GO_BP","GO:0008544","epidermis development",121,6.44644705012887e-06
+"Basal_vs_LumA","GO_BP","GO:0009410","response to xenobiotic stimulus",137,6.56178585179498e-06
+"Basal_vs_LumA","GO_BP","GO:0007600","sensory perception",164,6.56178585179498e-06
+"Basal_vs_LumA","GO_BP","GO:0035082","axoneme assembly",46,6.68550350826077e-06
+"LumB_vs_LumA","GO_BP","GO:0000280","nuclear division",76,4.75175769215038e-14
+"LumB_vs_LumA","GO_BP","GO:0000070","mitotic sister chromatid segregation",48,6.11051669949484e-14
+"LumB_vs_LumA","GO_BP","GO:0098813","nuclear chromosome segregation",62,9.83803105044029e-14
+"LumB_vs_LumA","GO_BP","GO:0140014","mitotic nuclear division",58,9.83803105044029e-14
+"LumB_vs_LumA","GO_BP","GO:0007059","chromosome segregation",73,2.42184232325721e-13
+"LumB_vs_LumA","GO_BP","GO:0000819","sister chromatid segregation",51,5.7103745199781e-13
+"LumB_vs_LumA","GO_BP","GO:0048285","organelle fission",77,1.02907132542377e-12
+"LumB_vs_LumA","GO_BP","GO:0007088","regulation of mitotic nuclear division",35,1.02907132542377e-12
+"LumB_vs_LumA","GO_BP","GO:0010965","regulation of mitotic sister chromatid separation",25,2.5347201794999e-12
+"LumB_vs_LumA","GO_BP","GO:0051783","regulation of nuclear division",37,7.24353151729987e-12
+"Her2_vs_LumA","GO_BP","GO:0016064","immunoglobulin mediated immune response",70,8.67772001837636e-16
+"Her2_vs_LumA","GO_BP","GO:0019724","B cell mediated immunity",70,1.24307109446082e-15
+"Her2_vs_LumA","GO_BP","GO:0019730","antimicrobial humoral response",56,5.39845525041872e-14
+"Her2_vs_LumA","GO_BP","GO:0006959","humoral immune response",76,5.44206398511052e-13
+"Her2_vs_LumA","GO_BP","GO:0031640","killing of cells of another organism",36,4.72165087357914e-10
+"Her2_vs_LumA","GO_BP","GO:0141061","disruption of cell in another organism",36,4.72165087357914e-10
+"Her2_vs_LumA","GO_BP","GO:0141060","disruption of anatomical structure in another organism",36,2.35335093508624e-09
+"Her2_vs_LumA","GO_BP","GO:0002449","lymphocyte mediated immunity",89,2.72077860941094e-09
+"Her2_vs_LumA","GO_BP","GO:0045109","intermediate filament organization",28,4.70496065669896e-08
+"Her2_vs_LumA","GO_BP","GO:0010817","regulation of hormone levels",110,7.12924189144273e-08

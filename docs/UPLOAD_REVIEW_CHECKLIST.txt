@@ -1,0 +1,12 @@
+BEFORE UPLOADING THIS FOLDER TO GITHUB:
+
+1. Inspect all R and R Markdown scripts.
+2. Remove passwords, tokens and credentials.
+3. Check for private local paths and identifiers.
+4. Check CSV tables for patient-level data.
+5. Verify permission to share derived outputs.
+6. Keep the repository PRIVATE during review.
+7. Do not upload raw GDC clinical data.
+8. Review file sizes before committing.
+
+This script does not automatically upload files.

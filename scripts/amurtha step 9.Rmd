@@ -1,0 +1,558 @@
+
+---
+title: "TCGA-BRCA Integrated Research Results"
+subtitle: "Cell Cycle Gene Expression, Functional Enrichment and Survival"
+date: "2026-11-20"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+
+library(ggplot2)
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+output_dir <- file.path(
+  project_dir,
+  "Step9_Final_Results"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+comparisons <- c(
+  "Basal_vs_LumA",
+  "LumB_vs_LumA",
+  "Her2_vs_LumA"
+)
+
+# Load saved summaries
+enrichment <- read.csv(
+  file.path(
+    project_dir,
+    "Step6_Enrichment_Results",
+    "TCGA_BRCA_Enrichment_Summary.csv"
+  )
+)
+
+km <- read.csv(
+  file.path(
+    project_dir,
+    "Step7_Survival_Results",
+    "Selected_Genes_KM_Summary.csv"
+  )
+)
+
+pam50 <- read.csv(
+  file.path(
+    project_dir,
+    "Step7_Survival_Results",
+    "PAM50_LogRank_Result.csv"
+  )
+)
+
+cox <- read.csv(
+  file.path(
+    project_dir,
+    "Step8_Cox_Results",
+    "TCGA_BRCA_Cox_Regression_Results.csv"
+  )
+)
+```
+
+# 1. Functional Enrichment Summary
+
+```{r enrichment-summary}
+knitr::kable(
+  enrichment[
+    ,
+    c(
+      "Comparison",
+      "Mapped_DEGs",
+      "GO_BP_Terms",
+      "KEGG_Pathways"
+    )
+  ],
+  caption = "Significant GO and KEGG Enrichment Results"
+)
+```
+
+# 2. Top GO Biological Processes
+
+```{r top-go}
+top_go <- list()
+
+for (comparison in comparisons) {
+
+  tab <- read.csv(
+    file.path(
+      project_dir,
+      "Step6_Enrichment_Results",
+      paste0(comparison, "_GO_BP.csv")
+    )
+  )
+
+  tab <- tab[
+    order(tab$p.adjust),
+    ,
+    drop = FALSE
+  ]
+
+  top <- head(tab, 10)
+
+  top$Comparison <- comparison
+
+  top_go[[comparison]] <- top[
+    ,
+    c(
+      "Comparison",
+      "ID",
+      "Description",
+      "Count",
+      "p.adjust"
+    )
+  ]
+}
+
+top_go_results <- do.call(rbind, top_go)
+rownames(top_go_results) <- NULL
+
+knitr::kable(
+  top_go_results,
+  digits = 4,
+  caption = "Top Ten GO Biological Processes per Comparison"
+)
+
+write.csv(
+  top_go_results,
+  file.path(
+    output_dir,
+    "Top_GO_Biological_Processes.csv"
+  ),
+  row.names = FALSE
+)
+```
+
+# 3. Top KEGG Pathways
+
+```{r top-kegg}
+top_kegg <- list()
+
+for (comparison in comparisons) {
+
+  tab <- read.csv(
+    file.path(
+      project_dir,
+      "Step6_Enrichment_Results",
+      paste0(comparison, "_KEGG.csv")
+    )
+  )
+
+  tab <- tab[
+    order(tab$p.adjust),
+    ,
+    drop = FALSE
+  ]
+
+  top <- head(tab, 10)
+
+  top$Comparison <- comparison
+
+  top_kegg[[comparison]] <- top[
+    ,
+    c(
+      "Comparison",
+      "ID",
+      "Description",
+      "Count",
+      "p.adjust"
+    )
+  ]
+}
+
+top_kegg_results <- do.call(rbind, top_kegg)
+rownames(top_kegg_results) <- NULL
+
+knitr::kable(
+  top_kegg_results,
+  digits = 4,
+  caption = "Top Ten KEGG Pathways per Comparison"
+)
+
+write.csv(
+  top_kegg_results,
+  file.path(
+    output_dir,
+    "Top_KEGG_Pathways.csv"
+  ),
+  row.names = FALSE
+)
+```
+
+# 4. Cell Cycle-Related Enriched Pathways
+
+Search all significant GO and KEGG results
+for pathways explicitly associated with
+cell cycle regulation and mitosis.
+
+```{r cell-cycle-pathways}
+keywords <- paste(
+  c(
+    "cell cycle",
+    "mitotic",
+    "DNA replication",
+    "chromosome segregation",
+    "spindle",
+    "checkpoint",
+    "sister chromatid"
+  ),
+  collapse = "|"
+)
+
+cell_cycle_pathways <- list()
+
+for (comparison in comparisons) {
+
+  for (database in c("GO_BP", "KEGG")) {
+
+    tab <- read.csv(
+      file.path(
+        project_dir,
+        "Step6_Enrichment_Results",
+        paste0(
+          comparison,
+          "_",
+          database,
+          ".csv"
+        )
+      )
+    )
+
+    hits <- tab[
+      grepl(
+        keywords,
+        tab$Description,
+        ignore.case = TRUE
+      ),
+      ,
+      drop = FALSE
+    ]
+
+    if (nrow(hits) == 0) next
+
+    hits$Comparison <- comparison
+    hits$Database <- database
+
+    cell_cycle_pathways[[
+      paste(comparison, database)
+    ]] <- hits[
+      ,
+      c(
+        "Comparison",
+        "Database",
+        "ID",
+        "Description",
+        "Count",
+        "p.adjust"
+      )
+    ]
+  }
+}
+
+if (length(cell_cycle_pathways) > 0) {
+
+  cell_cycle_results <- do.call(
+    rbind,
+    cell_cycle_pathways
+  )
+
+  rownames(cell_cycle_results) <- NULL
+
+  cell_cycle_results <- cell_cycle_results[
+    order(cell_cycle_results$p.adjust),
+    ,
+    drop = FALSE
+  ]
+
+  knitr::kable(
+    cell_cycle_results,
+    digits = 4,
+    caption = "Cell Cycle-Related Enriched Pathways"
+  )
+
+  write.csv(
+    cell_cycle_results,
+    file.path(
+      output_dir,
+      "Cell_Cycle_Enriched_Pathways.csv"
+    ),
+    row.names = FALSE
+  )
+
+} else {
+
+  cat(
+    "No matching cell cycle pathway descriptions found."
+  )
+}
+```
+
+# 5. Kaplan-Meier Results
+
+```{r km-summary}
+knitr::kable(
+  km,
+  digits = 4,
+  caption = "Gene-Level Kaplan-Meier Results"
+)
+
+knitr::kable(
+  pam50,
+  digits = 4,
+  caption = "PAM50 Overall Log-Rank Test"
+)
+```
+
+# 6. Adjusted Cox Regression Results
+
+```{r adjusted-cox}
+adjusted <- cox[
+  cox$Model == "Age_PAM50_Adjusted",
+  ,
+  drop = FALSE
+]
+
+adjusted <- adjusted[
+  ,
+  c(
+    "Gene",
+    "Patients",
+    "Events",
+    "HR",
+    "CI_Lower",
+    "CI_Upper",
+    "P_Value",
+    "FDR",
+    "PH_Gene_P",
+    "PH_Global_P"
+  )
+]
+
+knitr::kable(
+  adjusted,
+  digits = 4,
+  caption = "Age- and PAM50-Adjusted Cox Regression"
+)
+```
+
+# 7. Adjusted Cox Forest Plot
+
+```{r cox-forest, fig.height=6}
+plot_data <- adjusted
+
+plot_data$Gene <- factor(
+  plot_data$Gene,
+  levels = rev(plot_data$Gene)
+)
+
+ggplot(
+  plot_data,
+  aes(
+    x = HR,
+    y = Gene
+  )
+) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    colour = "grey50"
+  ) +
+  geom_errorbarh(
+    aes(
+      xmin = CI_Lower,
+      xmax = CI_Upper
+    ),
+    height = 0.2
+  ) +
+  geom_point(size = 3) +
+  scale_x_log10() +
+  labs(
+    title = "Adjusted Cox Regression",
+    subtitle = "Age and PAM50 subtype adjusted",
+    x = "Hazard Ratio (95% CI)",
+    y = "Cell Cycle Gene"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+# 8. Statistical Conclusions
+
+The Kaplan-Meier and Cox results should
+be interpreted together.
+
+The analysis evaluates associations within
+the TCGA-BRCA cohort and does not establish
+independent biomarker validation.
+
+```{r result-checks}
+cat(
+  "Genes with KM FDR < 0.05:",
+  sum(
+    km$FDR < 0.05,
+    na.rm = TRUE
+  ),
+  "\n"
+)
+
+cat(
+  "Adjusted Cox associations with FDR < 0.05:",
+  sum(
+    adjusted$FDR < 0.05,
+    na.rm = TRUE
+  ),
+  "\n"
+)
+
+cat(
+  "Adjusted models with PH gene test p < 0.05:",
+  sum(
+    adjusted$PH_Gene_P < 0.05,
+    na.rm = TRUE
+  ),
+  "\n"
+)
+```
+
+# 9. Reproducibility
+
+```{r reproducibility}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    output_dir,
+    "Step9_R_session_info.txt"
+  )
+)
+
+sessionInfo()
+```
+```{r}
+
+# ================================================
+# STEP 9: VERIFY FINAL RESEARCH RESULTS
+# TCGA-BRCA CELL CYCLE ANALYSIS
+# ================================================
+
+project_dir <- "D:/DOWNLOADS/amurtha"
+
+output_dir <- file.path(
+  project_dir,
+  "Step9_Final_Results"
+)
+
+cat("\n====================================\n")
+cat("STEP 9 FINAL RESULTS VERIFICATION\n")
+cat("====================================\n")
+
+# 1. Check output folder
+cat("\nOUTPUT FOLDER EXISTS:\n")
+print(dir.exists(output_dir))
+
+if (dir.exists(output_dir)) {
+
+  # 2. List saved files
+  cat("\nSAVED STEP 9 FILES:\n")
+  print(list.files(output_dir))
+
+  # 3. Check top GO processes
+  go_file <- file.path(
+    output_dir,
+    "Top_GO_Biological_Processes.csv"
+  )
+
+  if (file.exists(go_file)) {
+
+    top_go <- read.csv(
+      go_file,
+      stringsAsFactors = FALSE
+    )
+
+    cat("\nTOP GO BIOLOGICAL PROCESSES:\n")
+    print(top_go, row.names = FALSE)
+
+  } else {
+    cat("\nTop GO results not found.\n")
+  }
+
+  # 4. Check top KEGG pathways
+  kegg_file <- file.path(
+    output_dir,
+    "Top_KEGG_Pathways.csv"
+  )
+
+  if (file.exists(kegg_file)) {
+
+    top_kegg <- read.csv(
+      kegg_file,
+      stringsAsFactors = FALSE
+    )
+
+    cat("\nTOP KEGG PATHWAYS:\n")
+    print(top_kegg, row.names = FALSE)
+
+  } else {
+    cat("\nTop KEGG results not found.\n")
+  }
+
+  # 5. Check cell cycle enrichment
+  cell_cycle_file <- file.path(
+    output_dir,
+    "Cell_Cycle_Enriched_Pathways.csv"
+  )
+
+  if (file.exists(cell_cycle_file)) {
+
+    cell_cycle_results <- read.csv(
+      cell_cycle_file,
+      stringsAsFactors = FALSE
+    )
+
+    cat("\nCELL CYCLE ENRICHED PATHWAYS:\n")
+    print(
+      cell_cycle_results,
+      row.names = FALSE
+    )
+
+    cat("\nNUMBER OF CELL CYCLE PATHWAYS:\n")
+    print(nrow(cell_cycle_results))
+
+  } else {
+    cat("\nCell cycle pathway file not found.\n")
+  }
+
+} else {
+
+  cat("\nRun the complete Step 9 R Markdown analysis.\n")
+}
+
+cat("\n====================================\n")
+cat("STEP 9 VERIFICATION FINISHED\n")
+cat("====================================\n")
+
+```
+

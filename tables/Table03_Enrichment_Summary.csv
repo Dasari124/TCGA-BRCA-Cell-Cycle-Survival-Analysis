@@ -1,0 +1,4 @@
+"Comparison","Mapped_DEGs","GO_BP_Terms","KEGG_Pathways","GO_Status","KEGG_Status"
+"Basal_vs_LumA",4755,367,24,"Completed","Completed"
+"LumB_vs_LumA",1212,336,13,"Completed","Completed"
+"Her2_vs_LumA",2671,267,21,"Completed","Completed"

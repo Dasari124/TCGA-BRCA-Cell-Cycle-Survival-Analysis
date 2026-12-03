@@ -1,0 +1,3532 @@
+
+---
+title: "TCGA-BRCA | Complete Cell-Cycle Transcriptomics Workflow"
+subtitle: "Steps 01–10: Quality Control, Differential Expression, Pathways and Survival"
+author: "Reproducible Computational Research Workflow"
+date: "2026-11-20"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    self_contained: true
+params:
+  project_dir: "D:/DOWNLOADS/amurtha"
+---
+
+# Study Design, Hypotheses and Pseudocode
+
+## Primary research question
+
+How do cell-cycle-associated expression patterns differ
+between Basal-like, HER2-enriched, Luminal B and Luminal A
+breast tumours, and are selected transcripts associated
+with overall survival?
+
+## Analytical comparisons
+
+- Basal versus Luminal A
+- Luminal B versus Luminal A
+- HER2-enriched versus Luminal A
+
+Positive log2 fold change indicates higher expression
+in the first subtype relative to Luminal A.
+
+## Statistical thresholds
+
+Differential expression:
+
+- Benjamini-Hochberg FDR < 0.05
+- Absolute log2 fold change >= 1
+
+GO and KEGG pathway enrichment:
+
+- Adjusted p-value < 0.05
+- All tested, mapped genes as the background
+
+Survival analysis:
+
+- Overall survival
+- Kaplan-Meier and log-rank tests
+- Continuous-expression Cox regression
+- Multiple-testing correction across six genes
+
+## Research pseudocode
+
+```text
+INPUT:
+    TCGA-BRCA raw RNA-seq counts
+    TCGA-BRCA clinical information
+    PAM50 breast cancer subtype classifications
+
+STEP 01:
+    Verify packages, files and project structure
+    Load raw counts and clinical information
+    Check gene and sample identifiers
+
+STEP 02:
+    Identify primary breast tumour samples
+    Match patient records using TCGA barcodes
+    Match PAM50 molecular subtypes
+    Validate clinical and molecular metadata
+
+STEP 03:
+    Calculate library sizes and detected genes
+    Remove low-expression genes
+    Apply TMM normalisation
+    Calculate log2 counts per million
+    Perform principal component analysis
+
+STEP 04:
+    Construct the PAM50 design matrix
+    Fit limma-voom linear models
+    Test three subtype contrasts
+    Identify significant DEGs
+    Produce volcano plots and expression heatmaps
+
+STEP 05:
+    Retrieve annotated cell-cycle genes
+    Intersect annotations with significant DEGs
+    Count upregulated and downregulated genes
+    Compare subtype-specific cell-cycle profiles
+
+STEP 06:
+    Convert Ensembl IDs to Entrez IDs
+    Define the tested gene background
+    Perform GO Biological Process enrichment
+    Perform KEGG pathway enrichment
+    Generate enrichment plots and result tables
+
+STEP 07:
+    Construct overall-survival records
+    Exclude invalid event/censoring times
+    Compare survival across PAM50 subtypes
+    Analyse six selected cell-cycle genes
+    Correct gene-level p-values
+
+STEP 08:
+    Fit univariate Cox models
+    Fit age- and subtype-adjusted Cox models
+    Calculate hazard ratios and confidence intervals
+    Test proportional hazards assumptions
+    Generate forest plots
+
+STEP 09:
+    Integrate expression, pathway and survival results
+    Extract top biological pathways
+    Identify cell-cycle-associated pathways
+    Generate evidence-based scientific interpretation
+
+STEP 10:
+    Validate gene identities and expression direction
+    Review historical research checkpoints
+    Audit clinical stage availability
+    Save final output tables and provenance information
+
+OUTPUT:
+    HTML research report
+    CSV results
+    RDS analysis objects
+    Statistical figures
+    Quality-control reports
+    Reproducibility manifest
+```
+
+# Step 01 — Environment, Inputs and Provenance
+
+## 1.1 Configure the R environment
+
+```{r step01-setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 10,
+  fig.height = 6.5,
+  fig.align = "center",
+  dpi = 150
+)
+
+# Verify required packages before analysis.
+needed <- c(
+  "edgeR",
+  "limma",
+  "ggplot2",
+  "survival",
+  "clusterProfiler",
+  "org.Hs.eg.db",
+  "AnnotationDbi",
+  "knitr"
+)
+
+missing_packages <- needed[
+  !vapply(
+    needed,
+    requireNamespace,
+    logical(1),
+    quietly = TRUE
+  )
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Install missing packages: ",
+    paste(missing_packages, collapse = ", "),
+    ". Use install.packages() for CRAN packages ",
+    "and BiocManager::install() for Bioconductor."
+  )
+}
+
+# Project folder.
+project_dir <- normalizePath(
+  params$project_dir,
+  winslash = "/",
+  mustWork = TRUE
+)
+
+# Store new output separately from previous analyses.
+out_root <- file.path(
+  project_dir,
+  "CompletePipeline_Results"
+)
+
+for (i in 1:10) {
+  dir.create(
+    file.path(
+      out_root,
+      sprintf("Step%02d", i)
+    ),
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+# Helper to locate each step's output directory.
+step_dir <- function(i) {
+  file.path(out_root, sprintf("Step%02d", i))
+}
+
+# Save results consistently as CSV.
+write_table <- function(x, i, filename) {
+  path <- file.path(step_dir(i), filename)
+
+  utils::write.csv(
+    x,
+    path,
+    row.names = FALSE,
+    na = ""
+  )
+
+  invisible(path)
+}
+
+# Remove Ensembl gene-version suffix.
+clean_id <- function(x) {
+  sub("\\.[0-9]+$", "", as.character(x))
+}
+
+# Convert clinical values to numeric.
+to_numeric <- function(x) {
+  suppressWarnings(
+    as.numeric(as.character(x))
+  )
+}
+
+# Retrieve a column using possible names.
+get_col <- function(x, choices) {
+  for (nm in choices) {
+    if (nm %in% names(x)) {
+      return(x[[nm]])
+    }
+  }
+
+  rep(NA, nrow(x))
+}
+
+# Fill missing entries from another source.
+fill_missing <- function(old, candidate) {
+  old <- as.character(old)
+  candidate <- as.character(candidate)
+
+  vacant <- is.na(old) |
+    !nzchar(trimws(old)) |
+    tolower(old) %in% c(
+      "na",
+      "not reported",
+      "--"
+    )
+
+  old[vacant] <- candidate[vacant]
+
+  old
+}
+
+# Display very small p-values in scientific notation.
+format_p <- function(x) {
+  formatC(x, digits = 2, format = "e")
+}
+
+# =====================================================
+#  ROBUST TABLE FORMATTING FOR R MARKDOWN
+# =====================================================
+
+show_table <- function(
+    x,
+    caption = NULL,
+    digits = 4
+) {
+
+  # Prevent NULL or empty precision values
+  if (is.null(digits) || length(digits) == 0L) {
+    digits <- 4L
+  }
+
+  # Accept data frames, matrices and tables
+  if (is.table(x)) {
+    x <- as.data.frame(x)
+  }
+
+  # Generate an HTML-compatible table
+  knitr::kable(
+    x,
+    format = "html",
+    caption = caption,
+    digits = digits,
+    row.names = FALSE,
+    escape = TRUE
+  )
+}
+
+```
+
+## 1.2 Check all input files
+
+```{r step01-inputs}
+# Main files produced during earlier TCGA analysis.
+count_file <- file.path(
+  project_dir,
+  "TCGA_BRCA_counts_RECOVERED.rds"
+)
+
+clinical_file <- file.path(
+  project_dir,
+  "TCGA_BRCA_clinical_complete.rds"
+)
+
+subtype_file <- file.path(
+  project_dir,
+  "TCGA_BRCA_PAM50_subtypes.rds"
+)
+
+prior_metadata_file <- file.path(
+  project_dir,
+  "Step3C_Results",
+  "TCGA_BRCA_final_sample_metadata.rds"
+)
+
+matched_file <- file.path(
+  project_dir,
+  "TCGA_BRCA_matched_samples.rds"
+)
+
+inventory <- data.frame(
+  Input = c(
+    "Recovered raw counts",
+    "Clinical records",
+    "PAM50 subtypes",
+    "Earlier validated metadata",
+    "Earlier matched samples"
+  ),
+  Path = c(
+    count_file,
+    clinical_file,
+    subtype_file,
+    prior_metadata_file,
+    matched_file
+  ),
+  Exists = file.exists(
+    c(
+      count_file,
+      clinical_file,
+      subtype_file,
+      prior_metadata_file,
+      matched_file
+    )
+  )
+)
+
+print(
+  show_table(
+    inventory,
+    "Input Data Inventory"
+  )
+)
+
+# Raw counts and clinical data are mandatory.
+if (!file.exists(count_file) ||
+    !file.exists(clinical_file)) {
+  stop(
+    "Recovered counts or clinical data are missing. ",
+    "Check the project directory."
+  )
+}
+
+# At least one source of PAM50 information is required.
+if (!file.exists(subtype_file) &&
+    !file.exists(prior_metadata_file) &&
+    !file.exists(matched_file)) {
+  stop("No available PAM50 subtype source.")
+}
+
+# Read raw counts.
+raw_input <- readRDS(count_file)
+
+counts <- if (inherits(raw_input, "DGEList")) {
+  raw_input$counts
+} else {
+  raw_input
+}
+
+if (is.data.frame(counts)) {
+  counts <- as.matrix(counts)
+}
+
+if (!is.matrix(counts) ||
+    !is.numeric(counts)) {
+  stop("Raw counts must be a numeric matrix.")
+}
+
+# Verify annotation and sample identifiers.
+if (is.null(rownames(counts)) ||
+    is.null(colnames(counts))) {
+  stop("Missing gene or sample identifiers.")
+}
+
+# Raw sequencing counts should be non-negative,
+# finite and integer-valued.
+if (
+  anyNA(counts) ||
+  any(!is.finite(counts)) ||
+  any(counts < 0) ||
+  any(abs(counts - round(counts)) > 1e-8)
+) {
+  stop("Invalid values detected in raw counts.")
+}
+
+# Reject duplicate gene/sample identifiers.
+if (
+  anyDuplicated(rownames(counts)) ||
+  anyDuplicated(colnames(counts))
+) {
+  stop("Duplicate gene or sample identifiers.")
+}
+
+# Read clinical data.
+clinical <- readRDS(clinical_file)
+
+if (!is.data.frame(clinical)) {
+  stop("Clinical data must be a data frame.")
+}
+
+prior_metadata <- if (
+  file.exists(prior_metadata_file)
+) {
+  readRDS(prior_metadata_file)
+} else {
+  NULL
+}
+
+subtypes <- if (file.exists(subtype_file)) {
+  readRDS(subtype_file)
+} else {
+  NULL
+}
+
+matched <- if (file.exists(matched_file)) {
+  readRDS(matched_file)
+} else {
+  NULL
+}
+
+cat(
+  "Raw genes:", nrow(counts),
+  "\nRaw samples:", ncol(counts),
+  "\nClinical rows:", nrow(clinical),
+  "\n"
+)
+
+write_table(
+  inventory,
+  1,
+  "Input_Inventory.csv"
+)
+```
+
+### Scientific interpretation — Step 1
+
+The study uses existing TCGA-BRCA bulk RNA-seq and clinical information. Quality checks are necessary to ensure that gene counts, sample barcodes, molecular subtype assignments and patient records are appropriate for the intended statistical analyses.
+
+Bulk RNA-seq measurements represent expression from mixed cell populations within tumour samples. Consequently, observed subtype differences may reflect tumour biology, stromal composition, immune-cell infiltration or combinations of these factors.
+
+# Step 02 — Molecular Subtype and Clinical Matching
+
+## 2.1 Establish sample and patient identifiers
+
+```{r step02-matching}
+# TCGA patient barcode: first 12 characters.
+sample_ids <- colnames(counts)
+
+patient_ids <- substr(
+  sample_ids,
+  1,
+  12
+)
+
+# Sample-type code 01 indicates primary tumour.
+sample_type <- substr(
+  sample_ids,
+  14,
+  15
+)
+
+if (any(is.na(sample_type)) ||
+    any(sample_type != "01")) {
+  stop(
+    "Only primary tumour samples are permitted."
+  )
+}
+
+# This workflow expects one sample per patient.
+if (anyDuplicated(patient_ids)) {
+  stop(
+    "Multiple samples per patient detected. ",
+    "Resolve duplicates before continuing."
+  )
+}
+
+# Create the analysis metadata framework.
+meta <- data.frame(
+  sample_id = sample_ids,
+  patient_id = patient_ids,
+  PAM50 = rep(NA_character_, length(sample_ids)),
+  vital_status = rep(NA_character_, length(sample_ids)),
+  days_to_death = rep(NA_real_, length(sample_ids)),
+  days_to_last_follow_up = rep(
+    NA_real_,
+    length(sample_ids)
+  ),
+  age_years = rep(NA_real_, length(sample_ids)),
+  stage = rep(NA_character_, length(sample_ids)),
+  stringsAsFactors = FALSE
+)
+
+# Use previously validated metadata when available.
+if (!is.null(prior_metadata)) {
+
+  pm_ids <- as.character(
+    get_col(
+      prior_metadata,
+      c("sample_id", "sample.submitter_id")
+    )
+  )
+
+  if (
+    all(is.na(pm_ids)) ||
+    anyDuplicated(pm_ids[!is.na(pm_ids)])
+  ) {
+    stop(
+      "Earlier metadata IDs missing or duplicated."
+    )
+  }
+
+  ix <- match(meta$sample_id, pm_ids)
+
+  meta$PAM50 <- fill_missing(
+    meta$PAM50,
+    get_col(
+      prior_metadata,
+      c("PAM50", "BRCA_Subtype_PAM50")
+    )[ix]
+  )
+
+  meta$vital_status <- fill_missing(
+    meta$vital_status,
+    get_col(
+      prior_metadata,
+      c("vital_status")
+    )[ix]
+  )
+
+  meta$days_to_death <- to_numeric(
+    get_col(
+      prior_metadata,
+      c("days_to_death")
+    )[ix]
+  )
+
+  meta$days_to_last_follow_up <- to_numeric(
+    get_col(
+      prior_metadata,
+      c(
+        "days_to_last_follow_up",
+        "days_to_last_followup"
+      )
+    )[ix]
+  )
+
+  meta$age_years <- to_numeric(
+    get_col(
+      prior_metadata,
+      c("age_at_index", "age_years")
+    )[ix]
+  )
+
+  meta$stage <- fill_missing(
+    meta$stage,
+    get_col(
+      prior_metadata,
+      c("ajcc_pathologic_stage", "stage")
+    )[ix]
+  )
+}
+
+# Retrieve PAM50 subtype assignments.
+if (!is.null(subtypes)) {
+
+  st_ids <- as.character(
+    get_col(
+      subtypes,
+      c(
+        "patient",
+        "submitter_id",
+        "bcr_patient_barcode"
+      )
+    )
+  )
+
+  st_group <- as.character(
+    get_col(
+      subtypes,
+      c("BRCA_Subtype_PAM50", "PAM50")
+    )
+  )
+
+  if (anyDuplicated(st_ids[!is.na(st_ids)])) {
+    stop("Duplicate PAM50 patient IDs.")
+  }
+
+  ix <- match(
+    meta$patient_id,
+    st_ids
+  )
+
+  present <- !is.na(meta$PAM50) &
+    !is.na(st_group[ix])
+
+  if (any(
+    present &
+      meta$PAM50 != st_group[ix]
+  )) {
+    stop(
+      "PAM50 disagreement between metadata sources."
+    )
+  }
+
+  meta$PAM50 <- fill_missing(
+    meta$PAM50,
+    st_group[ix]
+  )
+}
+
+# Cross-check the previously matched sample file.
+if (!is.null(matched)) {
+
+  mt_samples <- as.character(
+    get_col(
+      matched,
+      c("sample.submitter_id", "sample_id")
+    )
+  )
+
+  if (
+    anyDuplicated(mt_samples[!is.na(mt_samples)])
+  ) {
+    stop("Duplicate matched-sample IDs.")
+  }
+
+  ix <- match(
+    meta$sample_id,
+    mt_samples
+  )
+
+  mt_group <- get_col(
+    matched,
+    c("PAM50", "BRCA_Subtype_PAM50")
+  )[ix]
+
+  present <- !is.na(meta$PAM50) &
+    !is.na(mt_group)
+
+  if (any(
+    present &
+      meta$PAM50 != as.character(mt_group)
+  )) {
+    stop("PAM50 disagreement with matched samples.")
+  }
+
+  meta$PAM50 <- fill_missing(
+    meta$PAM50,
+    mt_group
+  )
+}
+
+# Match clinical records by patient identifier,
+# never by their original row order.
+cl_ids <- as.character(
+  get_col(
+    clinical,
+    c(
+      "submitter_id",
+      "bcr_patient_barcode",
+      "patient"
+    )
+  )
+)
+
+cl_ids <- substr(cl_ids, 1, 12)
+
+if (
+  all(is.na(cl_ids)) ||
+  anyDuplicated(cl_ids[!is.na(cl_ids)])
+) {
+  stop("Clinical patient IDs missing or duplicated.")
+}
+
+ci <- match(
+  meta$patient_id,
+  cl_ids
+)
+
+if (anyNA(ci)) {
+  stop("Some RNA-seq patients lack clinical records.")
+}
+
+meta$vital_status <- fill_missing(
+  meta$vital_status,
+  get_col(clinical, "vital_status")[ci]
+)
+
+# Fill missing event and follow-up times.
+clinical_death_days <- to_numeric(
+  get_col(clinical, "days_to_death")[ci]
+)
+
+clinical_followup_days <- to_numeric(
+  get_col(
+    clinical,
+    c(
+      "days_to_last_follow_up",
+      "days_to_last_followup"
+    )
+  )[ci]
+)
+
+meta$days_to_death <- ifelse(
+  is.finite(meta$days_to_death),
+  meta$days_to_death,
+  clinical_death_days
+)
+
+meta$days_to_last_follow_up <- ifelse(
+  is.finite(meta$days_to_last_follow_up),
+  meta$days_to_last_follow_up,
+  clinical_followup_days
+)
+
+# Age at index in years.
+age_index <- to_numeric(
+  get_col(
+    clinical,
+    "age_at_index"
+  )[ci]
+)
+
+# Age at diagnosis in days: convert to years.
+age_diagnosis <- to_numeric(
+  get_col(
+    clinical,
+    "age_at_diagnosis"
+  )[ci]
+) / 365.25
+
+meta$age_years <- ifelse(
+  is.finite(meta$age_years),
+  meta$age_years,
+  age_index
+)
+
+meta$age_years <- ifelse(
+  is.finite(meta$age_years),
+  meta$age_years,
+  age_diagnosis
+)
+
+# Remove invalid or implausible ages.
+meta$age_years[
+  !is.finite(meta$age_years) |
+    meta$age_years < 18 |
+    meta$age_years > 110
+] <- NA_real_
+
+# Match pathological stage.
+meta$stage <- fill_missing(
+  meta$stage,
+  get_col(
+    clinical,
+    c(
+      "ajcc_pathologic_stage",
+      "tumor_stage"
+    )
+  )[ci]
+)
+
+# Standardise PAM50 labels.
+meta$PAM50 <- trimws(
+  as.character(meta$PAM50)
+)
+
+meta$PAM50[
+  meta$PAM50 %in% c("Luminal A", "LuminalA")
+] <- "LumA"
+
+meta$PAM50[
+  meta$PAM50 %in% c("Luminal B", "LuminalB")
+] <- "LumB"
+
+meta$PAM50[
+  meta$PAM50 %in% c(
+    "HER2",
+    "Her2-enriched",
+    "HER2-enriched"
+  )
+] <- "Her2"
+
+meta$PAM50[
+  meta$PAM50 %in% c(
+    "Basal-like",
+    "Basal-like breast cancer"
+  )
+] <- "Basal"
+
+valid_subtypes <- c(
+  "LumA",
+  "LumB",
+  "Her2",
+  "Basal"
+)
+
+if (
+  anyNA(meta$PAM50) ||
+  any(!meta$PAM50 %in% valid_subtypes)
+) {
+  stop(
+    "Missing or unexpected PAM50 classifications."
+  )
+}
+
+meta$PAM50 <- factor(
+  meta$PAM50,
+  levels = valid_subtypes
+)
+
+stopifnot(
+  identical(
+    meta$sample_id,
+    colnames(counts)
+  )
+)
+
+# Display final molecular subtype counts.
+sample_table <- as.data.frame(
+  table(meta$PAM50)
+)
+
+names(sample_table) <- c(
+  "PAM50",
+  "Samples"
+)
+
+print(
+  show_table(
+    sample_table,
+    "Matched Primary Tumour Samples"
+  )
+)
+
+# Export final metadata.
+write_table(
+  meta,
+  2,
+  "Matched_Sample_Clinical_Metadata.csv"
+)
+
+saveRDS(
+  meta,
+  file.path(
+    step_dir(2),
+    "Matched_Metadata.rds"
+  )
+)
+```
+
+### Scientific interpretation — Step 2
+
+Matching clinical, expression and subtype data through TCGA identifiers prevents patients from being assigned the wrong expression profiles or clinical outcomes.
+
+The earlier study identified 584 unique primary tumour samples, with 322 Luminal A, 118 Luminal B, 91 Basal-like and 53 HER2-enriched tumours.
+
+These are historical checkpoints; this workflow will calculate its own matching results.
+
+# Step 03 — RNA-seq Quality Control and Normalisation
+
+## 3.1 Examine raw sequencing counts
+
+```{r step03-normalize}
+# Library sizes before filtering.
+raw_lib <- colSums(counts)
+
+# Number of expressed genes per sample.
+raw_detect <- colSums(counts > 0)
+
+raw_qc <- data.frame(
+  sample_id = meta$sample_id,
+  PAM50 = meta$PAM50,
+  library_size = raw_lib,
+  detected_genes = raw_detect
+)
+
+write_table(
+  raw_qc,
+  3,
+  "Raw_Sample_QC.csv"
+)
+
+# Build an edgeR object.
+dge <- edgeR::DGEList(
+  counts = counts,
+  group = meta$PAM50
+)
+
+# Filter genes with insufficient expression.
+keep <- edgeR::filterByExpr(
+  dge,
+  group = meta$PAM50
+)
+
+if (sum(keep) < 1000) {
+  stop("Too few genes pass expression filtering.")
+}
+
+# Recalculate library sizes after filtering.
+dge <- dge[
+  keep,
+  ,
+  keep.lib.sizes = FALSE
+]
+
+# TMM normalisation.
+dge <- edgeR::calcNormFactors(
+  dge,
+  method = "TMM"
+)
+
+# Normalised log2 counts per million.
+logCPM <- edgeR::cpm(
+  dge,
+  log = TRUE,
+  prior.count = 2
+)
+
+stopifnot(
+  identical(
+    colnames(logCPM),
+    meta$sample_id
+  )
+)
+
+# Save normalised data.
+saveRDS(
+  dge,
+  file.path(
+    step_dir(3),
+    "TMM_DGEList.rds"
+  )
+)
+
+saveRDS(
+  logCPM,
+  file.path(
+    step_dir(3),
+    "TMM_Log2CPM.rds"
+  )
+)
+
+# Summarise normalisation factors.
+norm_qc <- data.frame(
+  sample_id = meta$sample_id,
+  PAM50 = meta$PAM50,
+  raw_library_size = raw_lib,
+  detected_raw_genes = raw_detect,
+  effective_library_size =
+    dge$samples$lib.size *
+    dge$samples$norm.factors,
+  TMM_factor = dge$samples$norm.factors
+)
+
+write_table(
+  norm_qc,
+  3,
+  "Normalisation_QC.csv"
+)
+
+cat(
+  "Genes before filtering:", nrow(counts),
+  "\nGenes retained:", nrow(dge),
+  "\nGenes filtered:", sum(!keep),
+  "\n"
+)
+
+qc_summary <- data.frame(
+  Metric = c(
+    "Raw genes",
+    "Retained genes",
+    "Samples",
+    "Minimum TMM factor",
+    "Median TMM factor",
+    "Maximum TMM factor"
+  ),
+  Value = c(
+    nrow(counts),
+    nrow(dge),
+    ncol(dge),
+    signif(min(dge$samples$norm.factors), 5),
+    signif(median(dge$samples$norm.factors), 5),
+    signif(max(dge$samples$norm.factors), 5)
+  )
+)
+
+print(
+  show_table(
+    qc_summary,
+    "Expression Filtering and TMM Summary"
+  )
+)
+```
+
+## 3.2 Visualise library sizes
+
+```{r step03-raw-qc-figure}
+q1 <- ggplot2::ggplot(
+  raw_qc,
+  ggplot2::aes(
+    x = PAM50,
+    y = library_size / 1e6,
+    fill = PAM50
+  )
+) +
+  ggplot2::geom_boxplot(
+    outlier.shape = NA,
+    alpha = 0.65
+  ) +
+  ggplot2::geom_jitter(
+    width = 0.16,
+    alpha = 0.35,
+    size = 0.7
+  ) +
+  ggplot2::labs(
+    title = "Raw RNA-seq Library Sizes",
+    x = "PAM50 Molecular Subtype",
+    y = "Millions of Mapped Counts"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    legend.position = "none"
+  )
+
+print(q1)
+```
+
+## 3.3 Principal component analysis
+
+```{r step03-pca}
+# Select the 2,000 most variable genes.
+n_pc <- min(
+  2000L,
+  nrow(logCPM)
+)
+
+variance <- apply(
+  logCPM,
+  1,
+  stats::var
+)
+
+if (any(!is.finite(variance))) {
+  stop("Non-finite expression variance in PCA.")
+}
+
+selected_pc_genes <- order(
+  variance,
+  decreasing = TRUE
+)[seq_len(n_pc)]
+
+# Samples are rows for principal component analysis.
+pc <- stats::prcomp(
+  t(logCPM[
+    selected_pc_genes,
+    ,
+    drop = FALSE
+  ]),
+  center = TRUE,
+  scale. = FALSE
+)
+
+# Calculate variance explained.
+variance_explained <- 100 *
+  pc$sdev^2 /
+  sum(pc$sdev^2)
+
+pca_data <- data.frame(
+  sample_id = meta$sample_id,
+  PAM50 = meta$PAM50,
+  PC1 = pc$x[, 1],
+  PC2 = pc$x[, 2]
+)
+
+write_table(
+  pca_data,
+  3,
+  "PCA_Sample_Coordinates.csv"
+)
+
+# PCA scatter plot directly inside R Markdown.
+p_pca <- ggplot2::ggplot(
+  pca_data,
+  ggplot2::aes(
+    x = PC1,
+    y = PC2,
+    colour = PAM50
+  )
+) +
+  ggplot2::geom_point(
+    alpha = 0.8,
+    size = 1.7
+  ) +
+  ggplot2::labs(
+    title = paste(
+      "PCA of Top",
+      n_pc,
+      "Variable Genes"
+    ),
+    x = sprintf(
+      "PC1 (%.1f%%)",
+      variance_explained[1]
+    ),
+    y = sprintf(
+      "PC2 (%.1f%%)",
+      variance_explained[2]
+    )
+  ) +
+  ggplot2::theme_minimal()
+
+print(p_pca)
+```
+
+### Scientific interpretation — Step 3
+
+Expression filtering removes genes with insufficient information for reliable differential expression testing. TMM normalisation addresses differences in relative RNA composition between samples.
+
+Principal component analysis provides a descriptive view of global expression differences and potential outliers. It may reveal subtype-associated separation, although PCA separation alone cannot establish statistically significant differential expression.
+
+**Important:** TMM normalisation does not correct unmodelled sequencing batches or other technical confounders. These must be investigated separately if batch metadata are available.
+
+---
+
+## Part 2 — Differential expression, cell cycle genes and pathway enrichment
+
+This section performs **Steps 4–6**, including limma-voom, volcano plots, expression heatmaps, cell cycle annotation, and GO/KEGG enrichment.
+
+Paste it immediately after Part 1.
+
+<CodeBlock language="markdown" editable>
+# Step 04 — limma-voom Differential Expression Analysis
+
+## 4.1 Design matrix, contrasts and model fitting
+
+```{r step04-deg}
+# Each PAM50 subtype receives its own model coefficient.
+design <- stats::model.matrix(
+  ~0 + PAM50,
+  data = meta
+)
+
+colnames(design) <- sub(
+  "^PAM50",
+  "",
+  colnames(design)
+)
+
+rownames(design) <- meta$sample_id
+
+# Confirm that all model coefficients are identifiable.
+stopifnot(
+  qr(design)$rank == ncol(design)
+)
+
+# Define subtype comparisons against Luminal A.
+contrasts <- limma::makeContrasts(
+  Basal_vs_LumA = Basal - LumA,
+  LumB_vs_LumA = LumB - LumA,
+  Her2_vs_LumA = Her2 - LumA,
+  levels = design
+)
+
+# Estimate mean-variance relationship using voom.
+voom_object <- limma::voom(
+  dge,
+  design,
+  plot = FALSE
+)
+
+# Fit weighted linear models.
+fit <- limma::lmFit(
+  voom_object,
+  design
+)
+
+# Apply contrasts and empirical Bayes moderation.
+fit <- limma::contrasts.fit(
+  fit,
+  contrasts
+)
+
+fit <- limma::eBayes(fit)
+
+saveRDS(
+  fit,
+  file.path(
+    step_dir(4),
+    "Limma_Voom_Fitted_Contrasts.rds"
+  )
+)
+
+# Extract complete DEG results for each comparison.
+deg_list <- list()
+deg_summary <- list()
+
+for (contrast_name in colnames(contrasts)) {
+
+  tab <- limma::topTable(
+    fit,
+    coef = contrast_name,
+    number = Inf,
+    sort.by = "P"
+  )
+
+  tab$Gene_ID <- rownames(tab)
+  tab$Ensembl_Clean <- clean_id(tab$Gene_ID)
+
+  # Statistical and effect-size criteria.
+  tab$Significant <- (
+    !is.na(tab$adj.P.Val) &
+    tab$adj.P.Val < 0.05 &
+    abs(tab$logFC) >= 1
+  )
+
+  tab$Direction <- ifelse(
+    tab$Significant & tab$logFC >= 1,
+    "Up",
+    ifelse(
+      tab$Significant & tab$logFC <= -1,
+      "Down",
+      "Not_selected"
+    )
+  )
+
+  deg_list[[contrast_name]] <- tab
+
+  # Save all tested genes.
+  write_table(
+    tab,
+    4,
+    paste0(
+      contrast_name,
+      "_All_Genes.csv"
+    )
+  )
+
+  # Save selected differentially expressed genes.
+  write_table(
+    tab[tab$Significant, , drop = FALSE],
+    4,
+    paste0(
+      contrast_name,
+      "_Selected_DEGs.csv"
+    )
+  )
+
+  # Summarise upregulated and downregulated genes.
+  deg_summary[[contrast_name]] <- data.frame(
+    Comparison = contrast_name,
+    Tested = nrow(tab),
+    Selected = sum(tab$Significant),
+    Up = sum(tab$Direction == "Up"),
+    Down = sum(tab$Direction == "Down")
+  )
+}
+
+deg_summary <- do.call(
+  rbind,
+  deg_summary
+)
+
+rownames(deg_summary) <- NULL
+
+write_table(
+  deg_summary,
+  4,
+  "DEG_Summary.csv"
+)
+
+print(
+  show_table(
+    deg_summary,
+    "limma-voom Differential Expression Results"
+  )
+)
+```
+
+## 4.2 Volcano plots for each comparison
+
+```{r step04-volcanoes, fig.height=5.5}
+for (contrast_name in names(deg_list)) {
+
+  tab <- deg_list[[contrast_name]]
+
+  tab$minus_log_FDR <- -log10(
+    pmax(
+      tab$adj.P.Val,
+      .Machine$double.xmin
+    )
+  )
+
+  p <- ggplot2::ggplot(
+    tab,
+    ggplot2::aes(
+      x = logFC,
+      y = minus_log_FDR,
+      colour = Direction
+    )
+  ) +
+    ggplot2::geom_point(
+      alpha = 0.5,
+      size = 0.55
+    ) +
+    ggplot2::scale_colour_manual(
+      values = c(
+        Up = "#B2182B",
+        Down = "#2166AC",
+        Not_selected = "grey75"
+      )
+    ) +
+    ggplot2::geom_vline(
+      xintercept = c(-1, 1),
+      linetype = "dashed",
+      colour = "grey50"
+    ) +
+    ggplot2::geom_hline(
+      yintercept = -log10(0.05),
+      linetype = "dashed",
+      colour = "grey50"
+    ) +
+    ggplot2::labs(
+      title = paste(
+        "DEG Volcano Plot:",
+        contrast_name
+      ),
+      x = "log2 Fold Change",
+      y = "-log10(BH Adjusted p-value)"
+    ) +
+    ggplot2::theme_minimal()
+
+  print(p)
+}
+```
+
+## 4.3 Heatmap of top differentially expressed genes
+
+```{r step04-mean-heatmap, fig.height=7}
+# Rank genes by the Basal-vs-LumA result.
+ranked <- deg_list[["Basal_vs_LumA"]]
+
+top30 <- head(
+  ranked$Gene_ID[ranked$Significant],
+  30
+)
+
+if (length(top30) > 0) {
+
+  selected <- logCPM[
+    top30,
+    ,
+    drop = FALSE
+  ]
+
+  # Calculate mean expression within each subtype.
+  mean_by_subtype <- sapply(
+    levels(meta$PAM50),
+    function(s) {
+      rowMeans(
+        selected[
+          ,
+          meta$PAM50 == s,
+          drop = FALSE
+        ]
+      )
+    }
+  )
+
+  # Standardise each gene across four subtype means.
+  z <- t(scale(t(mean_by_subtype)))
+  z[!is.finite(z)] <- 0
+
+  heat <- as.data.frame(
+    as.table(z),
+    stringsAsFactors = FALSE
+  )
+
+  names(heat) <- c(
+    "Ensembl",
+    "Subtype",
+    "RowZ"
+  )
+
+  p <- ggplot2::ggplot(
+    heat,
+    ggplot2::aes(
+      x = Subtype,
+      y = Ensembl,
+      fill = RowZ
+    )
+  ) +
+    ggplot2::geom_tile(
+      colour = "white",
+      linewidth = 0.15
+    ) +
+    ggplot2::scale_fill_gradient2(
+      low = "#3B6DBD",
+      mid = "white",
+      high = "#C84444"
+    ) +
+    ggplot2::labs(
+      title = "Top 30 Differentially Expressed Genes",
+      subtitle = "Row-scaled mean log2-CPM by subtype",
+      x = "PAM50 Subtype",
+      y = "Ensembl Gene ID",
+      fill = "Row Z-score"
+    ) +
+    ggplot2::theme_minimal(base_size = 9)
+
+  print(p)
+}
+```
+
+### Scientific interpretation — Step 4
+
+A positive log2 fold change indicates higher expression in the subtype named first compared with Luminal A. A negative value indicates lower expression.
+
+The earlier analysis identified:
+
+| Comparison | Previously identified DEGs |
+|---|---:|
+| Basal vs LumA | 6,159 |
+| LumB vs LumA | 1,415 |
+| Her2 vs LumA | 3,511 |
+
+These values are used only as reference checkpoints. The workflow recalculates them from the count matrix.
+
+The observed differences indicate transcriptional heterogeneity among the molecular subtypes. Differential expression alone does not demonstrate causation or clinical predictive value.
+
+# Step 05 — Cell Cycle Gene Identification
+
+## 5.1 Retrieve cell cycle-related gene annotations
+
+```{r step05-cell-cycle}
+# GO:0007049 corresponds to the cell cycle.
+# GOALL includes propagated ontology annotations.
+
+cc_annotations <- AnnotationDbi::select(
+  org.Hs.eg.db::org.Hs.eg.db,
+  keys = "GO:0007049",
+  keytype = "GOALL",
+  columns = "ENSEMBL"
+)
+
+# Obtain unique Ensembl identifiers.
+cc_ids <- unique(
+  stats::na.omit(
+    as.character(cc_annotations$ENSEMBL)
+  )
+)
+
+if (length(cc_ids) < 100) {
+  stop(
+    "Cell cycle annotation returned too few genes."
+  )
+}
+
+cc_summary <- list()
+cc_list <- list()
+
+# Intersect annotated cell cycle genes with DEGs.
+for (contrast_name in names(deg_list)) {
+
+  tab <- deg_list[[contrast_name]]
+
+  subset <- tab[
+    tab$Significant &
+      tab$Ensembl_Clean %in% cc_ids,
+    ,
+    drop = FALSE
+  ]
+
+  cc_list[[contrast_name]] <- subset
+
+  write_table(
+    subset,
+    5,
+    paste0(
+      contrast_name,
+      "_CellCycle_DEGs.csv"
+    )
+  )
+
+  cc_summary[[contrast_name]] <- data.frame(
+    Comparison = contrast_name,
+    CellCycle_Selected = nrow(subset),
+    Up = sum(subset$Direction == "Up"),
+    Down = sum(subset$Direction == "Down")
+  )
+}
+
+cc_summary <- do.call(
+  rbind,
+  cc_summary
+)
+
+rownames(cc_summary) <- NULL
+
+write_table(
+  cc_summary,
+  5,
+  "CellCycle_DEG_Summary.csv"
+)
+
+print(
+  show_table(
+    cc_summary,
+    "Cell Cycle-Associated Differential Expression"
+  )
+)
+
+cat(
+  "Unique annotated cell cycle Ensembl IDs:",
+  length(cc_ids),
+  "\n"
+)
+```
+
+## 5.2 Compare upregulated and downregulated cell cycle genes
+
+```{r step05-direction-chart}
+cc_bars <- rbind(
+  data.frame(
+    Comparison = cc_summary$Comparison,
+    Direction = "Up",
+    Count = cc_summary$Up
+  ),
+  data.frame(
+    Comparison = cc_summary$Comparison,
+    Direction = "Down",
+    Count = cc_summary$Down
+  )
+)
+
+p <- ggplot2::ggplot(
+  cc_bars,
+  ggplot2::aes(
+    x = Comparison,
+    y = Count,
+    fill = Direction
+  )
+) +
+  ggplot2::geom_col(
+    position = "dodge"
+  ) +
+  ggplot2::scale_fill_manual(
+    values = c(
+      Up = "#B2182B",
+      Down = "#2166AC"
+    )
+  ) +
+  ggplot2::labs(
+    title = "Cell Cycle Differential Expression",
+    subtitle = "Upregulated and downregulated genes",
+    x = "Subtype Comparison",
+    y = "Number of Genes"
+  ) +
+  ggplot2::theme_minimal()
+
+print(p)
+```
+
+### Scientific interpretation — Step 5
+
+The cell cycle annotation provides a predefined biological gene category for evaluating subtype differences.
+
+Your earlier analysis identified 356 cell cycle-associated DEGs in Basal vs Luminal A, 155 in Luminal B vs Luminal A and 185 in HER2-enriched vs Luminal A.
+
+These values represent the selected genes within each comparison. Genes appearing in multiple comparisons are not independent discoveries.
+
+The directions of differential expression must be inspected before describing genes or pathways as increased or decreased in a subtype.
+
+# Step 06 — GO and KEGG Functional Enrichment
+
+## 6.1 Create a background gene universe
+
+```{r step06-enrichment}
+# Use all genes tested by the DEG model as background.
+# Do not use only the selected cell cycle genes.
+
+all_genes <- unique(
+  clean_id(rownames(dge))
+)
+
+# Map Ensembl identifiers to Entrez identifiers.
+entrez_map <- AnnotationDbi::mapIds(
+  org.Hs.eg.db::org.Hs.eg.db,
+  keys = all_genes,
+  keytype = "ENSEMBL",
+  column = "ENTREZID",
+  multiVals = "first"
+)
+
+# Helper for obtaining unique mapped Entrez IDs.
+to_entrez <- function(ids) {
+
+  val <- unname(
+    as.character(
+      entrez_map[clean_id(ids)]
+    )
+  )
+
+  unique(
+    val[
+      !is.na(val) &
+        nzchar(val)
+    ]
+  )
+}
+
+background_entrez <- to_entrez(all_genes)
+
+if (length(background_entrez) < 1000) {
+  stop("Insufficient mapped Entrez background.")
+}
+
+cat(
+  "Tested genes:",
+  length(all_genes),
+  "\nMapped Entrez background:",
+  length(background_entrez),
+  "\n"
+)
+
+# Create an empty enrichment result structure.
+empty_enrichment <- function() {
+  data.frame(
+    ID = character(),
+    Description = character(),
+    GeneRatio = character(),
+    Count = integer(),
+    p.adjust = numeric(),
+    stringsAsFactors = FALSE
+  )
+}
+
+# Capture analysis failures explicitly.
+run_safe <- function(run_function) {
+
+  tryCatch({
+
+    object <- run_function()
+
+    tab <- if (is.null(object)) {
+      empty_enrichment()
+    } else {
+      as.data.frame(object)
+    }
+
+    if (nrow(tab) > 0) {
+
+      tab <- tab[
+        !is.na(tab$p.adjust) &
+          tab$p.adjust < 0.05,
+        ,
+        drop = FALSE
+      ]
+    }
+
+    list(
+      data = tab,
+      status = "Completed",
+      count = nrow(tab)
+    )
+
+  }, error = function(e) {
+
+    list(
+      data = NULL,
+      status = paste(
+        "FAILED:",
+        conditionMessage(e)
+      ),
+      count = NA_integer_
+    )
+  })
+}
+```
+
+## 6.2 Perform GO Biological Process and KEGG enrichment
+
+```{r step06-run-enrichment}
+go_results <- list()
+kegg_results <- list()
+enrich_summary <- list()
+
+for (contrast_name in names(deg_list)) {
+
+  # Select Entrez-mapped significant DEGs.
+  input_genes <- to_entrez(
+    deg_list[[contrast_name]]$Gene_ID[
+      deg_list[[contrast_name]]$Significant
+    ]
+  )
+
+  if (length(input_genes) < 10) {
+    stop(
+      "Too few mapped DEGs: ",
+      contrast_name
+    )
+  }
+
+  # GO Biological Process.
+  go_result <- run_safe(function() {
+
+    clusterProfiler::enrichGO(
+      gene = input_genes,
+      OrgDb = org.Hs.eg.db::org.Hs.eg.db,
+      keyType = "ENTREZID",
+      ont = "BP",
+      universe = background_entrez,
+      pAdjustMethod = "BH",
+      pvalueCutoff = 1,
+      qvalueCutoff = 1,
+      minGSSize = 10,
+      maxGSSize = 500,
+      readable = TRUE
+    )
+  })
+
+  # KEGG enrichment.
+  kegg_result <- run_safe(function() {
+
+    clusterProfiler::enrichKEGG(
+      gene = input_genes,
+      organism = "hsa",
+      keyType = "kegg",
+      universe = background_entrez,
+      pAdjustMethod = "BH",
+      pvalueCutoff = 1,
+      qvalueCutoff = 1,
+      minGSSize = 10,
+      maxGSSize = 500
+    )
+  })
+
+  go_results[[contrast_name]] <- go_result$data
+  kegg_results[[contrast_name]] <- kegg_result$data
+
+  # Save successful GO results.
+  if (!is.null(go_result$data)) {
+
+    write_table(
+      go_result$data,
+      6,
+      paste0(
+        contrast_name,
+        "_GO_BP.csv"
+      )
+    )
+  }
+
+  # Save successful KEGG results.
+  if (!is.null(kegg_result$data)) {
+
+    write_table(
+      kegg_result$data,
+      6,
+      paste0(
+        contrast_name,
+        "_KEGG.csv"
+      )
+    )
+  }
+
+  enrich_summary[[contrast_name]] <- data.frame(
+    Comparison = contrast_name,
+    Mapped_DEGs = length(input_genes),
+    GO_BP_Terms = go_result$count,
+    KEGG_Pathways = kegg_result$count,
+    GO_Status = go_result$status,
+    KEGG_Status = kegg_result$status
+  )
+}
+
+enrich_summary <- do.call(
+  rbind,
+  enrich_summary
+)
+
+rownames(enrich_summary) <- NULL
+
+write_table(
+  enrich_summary,
+  6,
+  "Enrichment_Summary.csv"
+)
+
+print(
+  show_table(
+    enrich_summary,
+    "GO and KEGG Enrichment Summary"
+  )
+)
+```
+
+## 6.3 GO and KEGG enrichment dot plots
+
+```{r step06-enrichment-figure, fig.height=7}
+plot_enrichment <- function(
+    tab,
+    comparison,
+    database,
+    max_terms = 12
+) {
+
+  if (is.null(tab) || nrow(tab) == 0) {
+    return(NULL)
+  }
+
+  # Retain the most significant terms.
+  tab <- head(
+    tab[
+      order(tab$p.adjust),
+      ,
+      drop = FALSE
+    ],
+    max_terms
+  )
+
+  # Convert GeneRatio from "numerator/denominator".
+  part <- strsplit(
+    as.character(tab$GeneRatio),
+    "/",
+    fixed = TRUE
+  )
+
+  tab$ratio <- vapply(
+    part,
+    function(x) {
+      if (
+        length(x) == 2 &&
+        as.numeric(x[2]) > 0
+      ) {
+        as.numeric(x[1]) / as.numeric(x[2])
+      } else {
+        NA_real_
+      }
+    },
+    numeric(1)
+  )
+
+  tab <- tab[
+    is.finite(tab$ratio),
+    ,
+    drop = FALSE
+  ]
+
+  if (nrow(tab) == 0) {
+    return(NULL)
+  }
+
+  tab$label <- factor(
+    tab$Description,
+    levels = rev(unique(tab$Description))
+  )
+
+  tab$logFDR <- -log10(
+    pmax(
+      tab$p.adjust,
+      .Machine$double.xmin
+    )
+  )
+
+  ggplot2::ggplot(
+    tab,
+    ggplot2::aes(
+      x = ratio,
+      y = label,
+      size = Count,
+      colour = logFDR
+    )
+  ) +
+    ggplot2::geom_point(
+      alpha = 0.88
+    ) +
+    ggplot2::scale_colour_gradient(
+      low = "#4575B4",
+      high = "#D73027"
+    ) +
+    ggplot2::labs(
+      title = paste(
+        database,
+        comparison,
+        sep = " | "
+      ),
+      x = "Gene Ratio",
+      y = NULL,
+      colour = "-log10(FDR)",
+      size = "Gene Count"
+    ) +
+    ggplot2::theme_minimal(base_size = 10)
+}
+
+# Draw GO and KEGG plots for all comparisons.
+for (contrast_name in names(deg_list)) {
+
+  for (database in c("GO BP", "KEGG")) {
+
+    tab <- if (database == "GO BP") {
+      go_results[[contrast_name]]
+    } else {
+      kegg_results[[contrast_name]]
+    }
+
+    p <- plot_enrichment(
+      tab,
+      contrast_name,
+      database
+    )
+
+    if (!is.null(p)) {
+      print(p)
+    }
+  }
+}
+```
+
+### Scientific interpretation — Step 6
+
+GO and KEGG enrichment identify biological categories that contain more selected DEGs than expected relative to the tested, annotated background.
+
+Your earlier results were:
+
+| Comparison | GO-BP terms | KEGG pathways |
+|---|---:|---:|
+| Basal vs LumA | 367 | 24 |
+| LumB vs LumA | 336 | 13 |
+| Her2 vs LumA | 267 | 21 |
+
+The Luminal B comparison showed particularly strong enrichment for mitotic nuclear division, chromosome segregation and cell cycle-related processes.
+
+KEGG Cell cycle (`hsa04110`) was significant in all three previously examined comparisons.
+
+**Important:** An enriched pathway is not necessarily activated. The analysis combines selected DEGs of both expression directions. A pathway's apparent biological direction requires additional gene-level evidence.
+
+KEGG annotation retrieval may require internet access. If retrieval fails, the analysis records a failure rather than incorrectly reporting zero pathways.
+
+---
+
+## Part 3 — Kaplan–Meier survival and Cox regression
+
+This section completes **Steps 7 and 8**, including clinical survival validation, seven Kaplan–Meier curves, six univariate Cox models, six adjusted Cox models, hazard ratios, confidence intervals and proportional hazards diagnostics.
+
+Paste it immediately after Part 2.
+
+<CodeBlock language="markdown" editable>
+# Step 07 — Kaplan-Meier Overall Survival Analysis
+
+## 7.1 Construct the overall-survival endpoint
+
+```{r step07-survival-cohort}
+# Standardise clinical vital status.
+status <- tolower(
+  trimws(as.character(meta$vital_status))
+)
+
+# Event indicator:
+# 1 = observed death
+# 0 = alive at last follow-up (censored)
+event <- ifelse(
+  status == "dead",
+  1L,
+  ifelse(
+    status == "alive",
+    0L,
+    NA_integer_
+  )
+)
+
+# For deceased patients, use days to death.
+# For living patients, use days to last follow-up.
+time_days <- ifelse(
+  event == 1L,
+  meta$days_to_death,
+  ifelse(
+    event == 0L,
+    meta$days_to_last_follow_up,
+    NA_real_
+  )
+)
+
+# Identify patients with valid survival data.
+valid_survival <- (
+  !is.na(event) &
+    is.finite(time_days) &
+    time_days > 0
+)
+
+# Keep a record of every patient and exclusion.
+survival_audit <- data.frame(
+  sample_id = meta$sample_id,
+  patient_id = meta$patient_id,
+  PAM50 = meta$PAM50,
+  event = event,
+  time_days = time_days,
+  age_years = meta$age_years,
+  stage = meta$stage,
+  valid_survival = valid_survival
+)
+
+write_table(
+  survival_audit,
+  7,
+  "Survival_Data_Audit.csv"
+)
+
+# Retain complete survival endpoints.
+surv_dat <- survival_audit[
+  valid_survival,
+  ,
+  drop = FALSE
+]
+
+stopifnot(
+  !anyDuplicated(surv_dat$patient_id),
+  all(surv_dat$event %in% c(0, 1))
+)
+
+cat(
+  "Total patients:", nrow(meta),
+  "\nValid survival patients:", nrow(surv_dat),
+  "\nDeath events:", sum(surv_dat$event == 1),
+  "\nCensored patients:", sum(surv_dat$event == 0),
+  "\nExcluded:", sum(!valid_survival),
+  "\n"
+)
+
+survival_table <- as.data.frame(
+  table(
+    PAM50 = surv_dat$PAM50,
+    Event = surv_dat$event
+  )
+)
+
+print(
+  show_table(
+    survival_table,
+    "Overall Survival Cohort by PAM50"
+  )
+)
+```
+
+## 7.2 Kaplan–Meier survival across molecular subtypes
+
+```{r step07-pam50-km}
+# Kaplan-Meier survival model.
+pam50_fit <- survival::survfit(
+  survival::Surv(
+    time_days,
+    event
+  ) ~ PAM50,
+  data = surv_dat
+)
+
+# Global log-rank test.
+pam50_test <- survival::survdiff(
+  survival::Surv(
+    time_days,
+    event
+  ) ~ PAM50,
+  data = surv_dat
+)
+
+pam50_logrank_p <- stats::pchisq(
+  pam50_test$chisq,
+  df = length(pam50_test$n) - 1,
+  lower.tail = FALSE
+)
+
+write_table(
+  data.frame(
+    Test = "PAM50 overall log-rank",
+    Chisq = pam50_test$chisq,
+    P_value = pam50_logrank_p
+  ),
+  7,
+  "PAM50_LogRank.csv"
+)
+
+saveRDS(
+  pam50_fit,
+  file.path(
+    step_dir(7),
+    "PAM50_KM_Model.rds"
+  )
+)
+
+# Plot survival probabilities.
+subtype_colours <- c(
+  "#3B6DBD",
+  "#E69F00",
+  "#009E73",
+  "#CC79A7"
+)
+
+plot(
+  pam50_fit,
+  col = subtype_colours,
+  lwd = 2,
+  mark.time = TRUE,
+  xscale = 365.25,
+  xlab = "Time Since Diagnosis (Years)",
+  ylab = "Estimated Overall Survival",
+  main = "TCGA-BRCA Overall Survival by PAM50"
+)
+
+legend(
+  "bottomleft",
+  legend = levels(meta$PAM50),
+  col = subtype_colours,
+  lwd = 2,
+  bty = "n"
+)
+
+cat(
+  "PAM50 overall log-rank p-value:",
+  format_p(pam50_logrank_p),
+  "\n"
+)
+```
+
+## 7.3 Select and verify six cell cycle genes
+
+```{r step07-target-gene-map}
+targets <- data.frame(
+  Gene = c(
+    "CCNE1",
+    "CDC20",
+    "AURKB",
+    "PLK1",
+    "FOXM1",
+    "HJURP"
+  ),
+  Ensembl = c(
+    "ENSG00000105173",
+    "ENSG00000117399",
+    "ENSG00000178999",
+    "ENSG00000166851",
+    "ENSG00000111206",
+    "ENSG00000123485"
+  ),
+  stringsAsFactors = FALSE
+)
+
+# Independently verify Ensembl-to-symbol annotations.
+annotation_symbols <- AnnotationDbi::mapIds(
+  org.Hs.eg.db::org.Hs.eg.db,
+  keys = targets$Ensembl,
+  keytype = "ENSEMBL",
+  column = "SYMBOL",
+  multiVals = "first"
+)
+
+targets$Annotation_Symbol <- unname(
+  as.character(annotation_symbols)
+)
+
+# Stop on an annotation mismatch.
+if (
+  any(is.na(targets$Annotation_Symbol)) ||
+  any(targets$Gene != targets$Annotation_Symbol)
+) {
+  stop(
+    "Target gene symbol and Ensembl annotation mismatch."
+  )
+}
+
+# Remove Ensembl gene versions from expression rows.
+clean_expression_ids <- clean_id(
+  rownames(logCPM)
+)
+
+if (anyDuplicated(clean_expression_ids)) {
+  stop("Repeated cleaned Ensembl IDs.")
+}
+
+# Identify each target gene's expression row.
+gene_index <- match(
+  targets$Ensembl,
+  clean_expression_ids
+)
+
+if (anyNA(gene_index)) {
+  stop(
+    "One or more target genes were not retained."
+  )
+}
+
+print(
+  show_table(
+    targets,
+    "Verified Cell Cycle Gene Identifiers"
+  )
+)
+```
+
+## 7.4 Kaplan–Meier curves for six genes
+
+```{r step07-gene-km, fig.height=6}
+km_models <- list()
+km_rows <- list()
+
+for (k in seq_len(nrow(targets))) {
+
+  gene <- targets$Gene[k]
+
+  gd <- surv_dat
+
+  # Match expression using sample IDs.
+  gd$expression <- as.numeric(
+    logCPM[
+      gene_index[k],
+      gd$sample_id
+    ]
+  )
+
+  if (any(!is.finite(gd$expression))) {
+    stop(
+      "Missing expression for ",
+      gene
+    )
+  }
+
+  # Prespecified median-based grouping.
+  mid <- stats::median(gd$expression)
+
+  gd$expression_group <- factor(
+    ifelse(
+      gd$expression > mid,
+      "High",
+      "Low"
+    ),
+    levels = c("Low", "High")
+  )
+
+  if (length(unique(gd$expression_group)) < 2) {
+    stop(
+      "No high/low expression variation: ",
+      gene
+    )
+  }
+
+  # Fit Kaplan-Meier survival curves.
+  model <- survival::survfit(
+    survival::Surv(
+      time_days,
+      event
+    ) ~ expression_group,
+    data = gd
+  )
+
+  # Perform log-rank test.
+  test <- survival::survdiff(
+    survival::Surv(
+      time_days,
+      event
+    ) ~ expression_group,
+    data = gd
+  )
+
+  p <- stats::pchisq(
+    test$chisq,
+    df = 1,
+    lower.tail = FALSE
+  )
+
+  counts_group <- table(
+    gd$expression_group
+  )
+
+  # Store gene-level results.
+  km_rows[[gene]] <- data.frame(
+    Gene = gene,
+    Low_N = as.integer(counts_group["Low"]),
+    High_N = as.integer(counts_group["High"]),
+    Low_Deaths = sum(
+      gd$event[
+        gd$expression_group == "Low"
+      ]
+    ),
+    High_Deaths = sum(
+      gd$event[
+        gd$expression_group == "High"
+      ]
+    ),
+    Median_Log2CPM = mid,
+    LogRank_P = p
+  )
+
+  km_models[[gene]] <- model
+
+  # Plot inside R Markdown.
+  plot(
+    model,
+    col = c("#2166AC", "#B2182B"),
+    lwd = 2,
+    mark.time = TRUE,
+    xscale = 365.25,
+    xlab = "Time Since Diagnosis (Years)",
+    ylab = "Estimated Overall Survival",
+    main = paste(
+      "Exploratory Kaplan-Meier:",
+      gene
+    )
+  )
+
+  legend(
+    "bottomleft",
+    legend = c(
+      paste0(
+        "Low (n=",
+        counts_group["Low"],
+        ")"
+      ),
+      paste0(
+        "High (n=",
+        counts_group["High"],
+        ")"
+      )
+    ),
+    col = c("#2166AC", "#B2182B"),
+    lwd = 2,
+    bty = "n"
+  )
+
+  cat(
+    "\nGene:", gene,
+    "\nLog-rank p-value:", format_p(p),
+    "\n"
+  )
+}
+
+# Combine gene-level Kaplan-Meier results.
+km_table <- do.call(
+  rbind,
+  km_rows
+)
+
+rownames(km_table) <- NULL
+
+# Correct for six exploratory comparisons.
+km_table$FDR <- stats::p.adjust(
+  km_table$LogRank_P,
+  method = "BH"
+)
+
+write_table(
+  km_table,
+  7,
+  "Six_Gene_Kaplan_Meier.csv"
+)
+
+saveRDS(
+  km_models,
+  file.path(
+    step_dir(7),
+    "Six_Gene_KM_Models.rds"
+  )
+)
+
+print(
+  show_table(
+    km_table,
+    "Six-Gene Kaplan-Meier Survival Results",
+    digits = 4
+  )
+)
+```
+
+### Scientific interpretation — Step 7
+
+Your previous survival analysis included 572 patients, 67 observed deaths and 505 censored patients.
+
+The global PAM50 log-rank test produced p = 0.4377, providing no statistically significant evidence of survival differences among the four groups.
+
+Among the six cell cycle genes, CCNE1 produced a nominal log-rank p-value of 0.0341, but its FDR-adjusted value was 0.2045. None of the six exploratory gene associations remained significant after multiple-testing correction.
+
+Median expression splitting discards information about continuous expression. Therefore, this analysis must be interpreted alongside continuous-expression Cox regression.
+
+# Step 08 — Cox Proportional Hazards Regression
+
+## 8.1 Define the model-fitting function
+
+```{r step08-cox}
+fit_cox <- function(
+    gene,
+    row_index,
+    adjusted = FALSE
+) {
+
+  d <- surv_dat
+
+  # Match gene expression to survival patients.
+  d$expression <- as.numeric(
+    logCPM[
+      row_index,
+      d$sample_id
+    ]
+  )
+
+  if (any(!is.finite(d$expression))) {
+    stop(
+      "Non-finite expression for ",
+      gene
+    )
+  }
+
+  model_name <- if (adjusted) {
+    "Age_PAM50_Adjusted"
+  } else {
+    "Univariate"
+  }
+
+  # Adjusted analysis requires available age and subtype.
+  if (adjusted) {
+
+    d <- d[
+      is.finite(d$age_years) &
+        !is.na(d$PAM50),
+      ,
+      drop = FALSE
+    ]
+  }
+
+  # Avoid fitting models with insufficient data.
+  if (
+    nrow(d) < 100 ||
+    sum(d$event) < 20
+  ) {
+    stop(
+      "Insufficient records for ",
+      model_name
+    )
+  }
+
+  # Separate univariate and adjusted model formulas.
+  formula <- if (adjusted) {
+
+    survival::Surv(
+      time_days,
+      event
+    ) ~ expression + age_years + PAM50
+
+  } else {
+
+    survival::Surv(
+      time_days,
+      event
+    ) ~ expression
+
+  }
+
+  # Fit Cox proportional hazards model.
+  model <- survival::coxph(
+    formula,
+    data = d,
+    x = TRUE,
+    model = TRUE,
+    ties = "efron"
+  )
+
+  sm <- summary(model)
+
+  # Extract continuous-expression coefficient.
+  beta <- sm$coefficients[
+    "expression",
+    "coef"
+  ]
+
+  se <- sm$coefficients[
+    "expression",
+    "se(coef)"
+  ]
+
+  p <- sm$coefficients[
+    "expression",
+    "Pr(>|z|)"
+  ]
+
+  # Schoenfeld residual proportional hazards test.
+  ph <- survival::cox.zph(model)
+
+  # Return results and fitted objects.
+  list(
+    result = data.frame(
+      Gene = gene,
+      Model = model_name,
+      Patients = model$n,
+      Events = model$nevent,
+      HR = exp(beta),
+      CI_Lower = exp(beta - 1.96 * se),
+      CI_Upper = exp(beta + 1.96 * se),
+      P_Value = p,
+      PH_Gene_P = ph$table[
+        "expression",
+        "p"
+      ],
+      PH_Global_P = ph$table[
+        "GLOBAL",
+        "p"
+      ]
+    ),
+    fitted = model,
+    ph = ph
+  )
+}
+
+# Fit each of six genes in two model types.
+cox_rows <- list()
+cox_models <- list()
+ph_models <- list()
+
+for (k in seq_len(nrow(targets))) {
+
+  for (adjusted in c(FALSE, TRUE)) {
+
+    model_name <- if (adjusted) {
+      "Age_PAM50_Adjusted"
+    } else {
+      "Univariate"
+    }
+
+    id <- paste(
+      targets$Gene[k],
+      model_name,
+      sep = "__"
+    )
+
+    trial <- tryCatch(
+      fit_cox(
+        targets$Gene[k],
+        gene_index[k],
+        adjusted
+      ),
+      error = function(e) {
+        warning(
+          id,
+          ": ",
+          conditionMessage(e)
+        )
+        NULL
+      }
+    )
+
+    if (!is.null(trial)) {
+
+      cox_rows[[id]] <- trial$result
+      cox_models[[id]] <- trial$fitted
+      ph_models[[id]] <- trial$ph
+    }
+  }
+}
+
+if (!length(cox_rows)) {
+  stop("No Cox regression models completed.")
+}
+
+# Combine results.
+cox_table <- do.call(
+  rbind,
+  cox_rows
+)
+
+rownames(cox_table) <- NULL
+
+# Apply BH correction separately to each model family.
+cox_table$FDR <- NA_real_
+
+for (model_name in unique(cox_table$Model)) {
+
+  ix <- which(
+    cox_table$Model == model_name &
+      is.finite(cox_table$P_Value)
+  )
+
+  cox_table$FDR[ix] <- stats::p.adjust(
+    cox_table$P_Value[ix],
+    method = "BH"
+  )
+}
+
+# Save numerical results and fitted models.
+write_table(
+  cox_table,
+  8,
+  "Six_Gene_Cox_Models.csv"
+)
+
+saveRDS(
+  cox_models,
+  file.path(
+    step_dir(8),
+    "Six_Gene_Cox_Models.rds"
+  )
+)
+
+saveRDS(
+  ph_models,
+  file.path(
+    step_dir(8),
+    "Six_Gene_Proportional_Hazards.rds"
+  )
+)
+
+print(
+  show_table(
+    cox_table,
+    "Continuous-Expression Cox Regression",
+    digits = 4
+  )
+)
+```
+
+## 8.2 Adjusted Cox regression forest plot
+
+```{r step08-forest}
+forest <- cox_table[
+  cox_table$Model == "Age_PAM50_Adjusted" &
+    is.finite(cox_table$CI_Lower) &
+    cox_table$CI_Lower > 0,
+  ,
+  drop = FALSE
+]
+
+if (nrow(forest) > 0) {
+
+  forest$Gene <- factor(
+    forest$Gene,
+    levels = rev(targets$Gene)
+  )
+
+  p_forest <- ggplot2::ggplot(
+    forest,
+    ggplot2::aes(
+      x = HR,
+      y = Gene
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = 1,
+      linetype = "dashed",
+      colour = "grey50"
+    ) +
+    ggplot2::geom_segment(
+      ggplot2::aes(
+        x = CI_Lower,
+        xend = CI_Upper,
+        y = Gene,
+        yend = Gene
+      ),
+      linewidth = 0.8
+    ) +
+    ggplot2::geom_point(
+      size = 3,
+      colour = "#2166AC"
+    ) +
+    ggplot2::scale_x_log10() +
+    ggplot2::labs(
+      title = "Adjusted Cox Regression",
+      subtitle = paste(
+        "Age and PAM50 adjusted;",
+        "hazard ratio per +1 log2-CPM"
+      ),
+      x = "Hazard Ratio (Log Scale)",
+      y = "Cell Cycle Gene"
+    ) +
+    ggplot2::theme_minimal()
+
+  print(p_forest)
+}
+```
+
+### Scientific interpretation — Step 8
+
+The Cox regression evaluates associations between continuous gene expression and the hazard of death.
+
+An HR above 1 indicates a higher estimated hazard with increased expression, while an HR below 1 indicates a lower estimated hazard, subject to model assumptions.
+
+Your previously completed adjusted Cox analysis produced:
+
+| Gene | Adjusted HR | p-value |
+|---|---:|---:|
+| CCNE1 | 0.996 | 0.9749 |
+| CDC20 | 1.000 | 0.9986 |
+| AURKB | 1.031 | 0.8147 |
+| PLK1 | 1.138 | 0.3696 |
+| FOXM1 | 1.018 | 0.8947 |
+| HJURP | 1.018 | 0.9026 |
+
+None was statistically significant. The proportional hazards tests did not detect significant violations.
+
+The six genes are fitted separately, not combined into a prognostic signature. The adjusted models include age and molecular subtype, but not pathological stage.
+
+**Research limitation:** With only 67 observed deaths, power is restricted. Non-significant associations do not establish that biological effects are absent.
+
+---
+
+## Part 4 — Integrated scientific interpretation, final validation and reproducibility
+
+This is the final section, covering **Steps 9–10**. It combines the differential expression, pathway and survival analyses; identifies biologically relevant pathways; validates the expression direction of six cell cycle genes; checks historical results; and exports the complete research evidence.
+
+Paste this section immediately after Part 3.
+
+<CodeBlock language="markdown" editable>
+# Step 09 — Integrated Scientific Results and Interpretation
+
+## 9.1 Extract top GO and KEGG pathways
+
+```{r step09-pathway-tables, results='asis'}
+top_go <- list()
+top_kegg <- list()
+cellcycle_terms <- list()
+
+# Terms associated with the biological research question.
+keywords <- paste(
+  c(
+    "cell cycle",
+    "mitot",
+    "replication",
+    "chromosom",
+    "spindle",
+    "checkpoint",
+    "sister chromatid"
+  ),
+  collapse = "|"
+)
+
+for (contrast_name in names(deg_list)) {
+
+  for (db in c("GO_BP", "KEGG")) {
+
+    tab <- if (db == "GO_BP") {
+      go_results[[contrast_name]]
+    } else {
+      kegg_results[[contrast_name]]
+    }
+
+    if (is.null(tab) || !nrow(tab)) {
+      next
+    }
+
+    # Extract ten most significant terms.
+    top <- head(
+      tab[
+        order(tab$p.adjust),
+        ,
+        drop = FALSE
+      ],
+      10
+    )
+
+    top$Comparison <- contrast_name
+    top$Database <- db
+
+    cols <- c(
+      "Comparison",
+      "Database",
+      "ID",
+      "Description",
+      "Count",
+      "p.adjust"
+    )
+
+    if (db == "GO_BP") {
+
+      top_go[[contrast_name]] <- top[
+        ,
+        cols,
+        drop = FALSE
+      ]
+
+    } else {
+
+      top_kegg[[contrast_name]] <- top[
+        ,
+        cols,
+        drop = FALSE
+      ]
+    }
+
+    # Screen all significant enrichment terms
+    # for cell cycle-related descriptions.
+    relevant <- tab[
+      grepl(
+        keywords,
+        tab$Description,
+        ignore.case = TRUE
+      ),
+      ,
+      drop = FALSE
+    ]
+
+    if (nrow(relevant)) {
+
+      relevant$Comparison <- contrast_name
+      relevant$Database <- db
+
+      cellcycle_terms[[
+        paste(contrast_name, db)
+      ]] <- relevant[
+        ,
+        cols,
+        drop = FALSE
+      ]
+    }
+  }
+}
+
+# Combine the top enriched GO processes.
+go_top <- if (length(top_go)) {
+  do.call(rbind, top_go)
+} else {
+  data.frame()
+}
+
+# Combine the top enriched KEGG pathways.
+kegg_top <- if (length(top_kegg)) {
+  do.call(rbind, top_kegg)
+} else {
+  data.frame()
+}
+
+# Combine keyword-matched cell cycle entries.
+cc_terms <- if (length(cellcycle_terms)) {
+  do.call(rbind, cellcycle_terms)
+} else {
+  data.frame()
+}
+
+# Save final pathway result tables.
+if (nrow(go_top)) {
+
+  write_table(
+    go_top,
+    9,
+    "Top_10_GO_Per_Comparison.csv"
+  )
+}
+
+if (nrow(kegg_top)) {
+
+  write_table(
+    kegg_top,
+    9,
+    "Top_10_KEGG_Per_Comparison.csv"
+  )
+}
+
+if (nrow(cc_terms)) {
+
+  write_table(
+    cc_terms,
+    9,
+    "CellCycle_Keyword_Matched_Enrichment.csv"
+  )
+}
+
+# Display GO and KEGG tables.
+# Format very small p-values using scientific notation.
+for (
+  spec in list(
+    list(
+      x = go_top,
+      name = "GO Biological Process"
+    ),
+    list(
+      x = kegg_top,
+      name = "KEGG"
+    )
+  )
+) {
+
+  if (!nrow(spec$x)) {
+    next
+  }
+
+  display <- spec$x
+
+  display$p.adjust <- format_p(
+    display$p.adjust
+  )
+
+  cat(
+    "\n\n### Top enriched ",
+    spec$name,
+    " terms\n\n",
+    sep = ""
+  )
+
+  print(
+    show_table(
+      display,
+      paste(
+        "Top Ten",
+        spec$name,
+        "Terms"
+      )
+    )
+  )
+
+  cat("\n\n")
+}
+```
+
+## 9.2 Evaluate KEGG Cell cycle enrichment
+
+```{r step09-cellcycle-figure}
+if (nrow(cc_terms)) {
+
+  # Extract the direct KEGG Cell cycle pathway.
+  focus <- cc_terms[
+    cc_terms$Description == "Cell cycle" &
+      cc_terms$Database == "KEGG",
+    ,
+    drop = FALSE
+  ]
+
+  if (nrow(focus)) {
+
+    cat(
+      "KEGG Cell Cycle Enrichment:\n"
+    )
+
+    display <- focus
+
+    display$p.adjust <- format_p(
+      display$p.adjust
+    )
+
+    print(
+      show_table(
+        display,
+        "Cell Cycle KEGG Pathway by Subtype"
+      )
+    )
+  }
+
+  cat(
+    "Keyword-matched enrichment entries:",
+    nrow(cc_terms),
+    "\n"
+  )
+}
+```
+
+## 9.3 Generate results-derived scientific interpretation
+
+```{r step09-scientific-interpretation, results='asis'}
+cat(
+  "\n\n### Integrated Results Interpretation\n\n"
+)
+
+# Differential expression and enrichment findings.
+for (i in seq_len(nrow(deg_summary))) {
+
+  d <- deg_summary[i, ]
+
+  g <- enrich_summary[
+    enrich_summary$Comparison == d$Comparison,
+    ,
+    drop = FALSE
+  ]
+
+  cat(
+    "- **", d$Comparison, "**: ",
+    d$Selected,
+    " selected DEGs (",
+    d$Up,
+    " upregulated; ",
+    d$Down,
+    " downregulated). GO Biological Process terms: ",
+    g$GO_BP_Terms,
+    "; KEGG pathways: ",
+    g$KEGG_Pathways,
+    ".\n",
+    sep = ""
+  )
+}
+
+# Overall subtype survival.
+cat(
+  "\nThe global PAM50 log-rank p-value was **",
+  format_p(pam50_logrank_p),
+  "**.\n\n",
+  sep = ""
+)
+
+# Kaplan-Meier gene-level FDR results.
+cat(
+  "Among the six exploratory gene-level ",
+  "Kaplan-Meier tests, **",
+  sum(km_table$FDR < 0.05, na.rm = TRUE),
+  "** passed FDR < 0.05.\n\n",
+  sep = ""
+)
+
+# Adjusted Cox results.
+adj <- cox_table[
+  cox_table$Model == "Age_PAM50_Adjusted",
+  ,
+  drop = FALSE
+]
+
+cat(
+  "Among the six age- and PAM50-adjusted ",
+  "continuous-expression Cox models, **",
+  sum(adj$FDR < 0.05, na.rm = TRUE),
+  "** passed FDR < 0.05.\n\n",
+  sep = ""
+)
+
+cat(
+  "**Scientific distinction:** Differential expression, ",
+  "pathway enrichment and prognostic significance are ",
+  "different forms of evidence. Enrichment does not ",
+  "establish pathway activation, and an expression ",
+  "difference does not establish clinical usefulness.\n\n"
+)
+```
+
+### Scientific interpretation — Step 9
+
+The integrated findings demonstrate substantial transcriptional differences among breast cancer molecular subtypes.
+
+Your previous results identified cell cycle-associated pathways in all three comparisons, with particularly strong evidence for mitotic and chromosome-segregation processes in Luminal B relative to Luminal A.
+
+GO terms in HER2-enriched tumours included immunoglobulin-mediated and B-cell-mediated immune responses. Basal-like tumours showed enrichment involving hormone regulation, keratinization, epithelial development and neuroactive signalling.
+
+These patterns may reflect differences in tumour biology and cell composition.
+
+However, the six genes investigated through Kaplan–Meier and Cox regression did not demonstrate FDR-significant survival associations in the current analysis.
+
+Taken together, the evidence supports molecular-subtype-associated cell cycle transcriptional differences, without establishing a validated prognostic biomarker.
+
+# Step 10 — Final Validation, Quality Control and Export
+
+## 10.1 Validate gene expression direction
+
+```{r step10-target-direction}
+direction_rows <- list()
+
+for (contrast_name in names(deg_list)) {
+
+  tab <- deg_list[[contrast_name]]
+
+  # Match genes by cleaned Ensembl identifier.
+  ix <- match(
+    targets$Ensembl,
+    tab$Ensembl_Clean
+  )
+
+  if (anyNA(ix)) {
+    stop(
+      "Target gene absent from DEG results: ",
+      contrast_name
+    )
+  }
+
+  direction_rows[[contrast_name]] <- data.frame(
+    Comparison = contrast_name,
+    Gene = targets$Gene,
+    Ensembl = targets$Ensembl,
+    logFC = tab$logFC[ix],
+    FDR = tab$adj.P.Val[ix],
+    Direction = as.character(
+      tab$Direction[ix]
+    )
+  )
+}
+
+# Combine all three comparisons.
+target_directions <- do.call(
+  rbind,
+  direction_rows
+)
+
+rownames(target_directions) <- NULL
+
+write_table(
+  target_directions,
+  10,
+  "Six_Gene_FoldChange_and_Direction.csv"
+)
+
+print(
+  show_table(
+    target_directions,
+    "Six Cell Cycle Genes: Expression Direction",
+    digits = 4
+  )
+)
+```
+
+## 10.2 Create final differential expression heatmap
+
+```{r step10-direction-heatmap}
+tiles <- target_directions
+
+tiles$Gene <- factor(
+  tiles$Gene,
+  levels = rev(targets$Gene)
+)
+
+tiles$Comparison <- factor(
+  tiles$Comparison,
+  levels = names(deg_list)
+)
+
+# Append an asterisk to genes meeting
+# both the FDR and effect-size thresholds.
+tiles$label <- paste0(
+  sprintf(
+    "%.2f",
+    tiles$logFC
+  ),
+  ifelse(
+    tiles$Direction != "Not_selected",
+    "*",
+    ""
+  )
+)
+
+p <- ggplot2::ggplot(
+  tiles,
+  ggplot2::aes(
+    x = Comparison,
+    y = Gene,
+    fill = logFC
+  )
+) +
+  ggplot2::geom_tile(
+    colour = "white",
+    linewidth = 1
+  ) +
+  ggplot2::geom_text(
+    ggplot2::aes(label = label),
+    size = 4
+  ) +
+  ggplot2::scale_fill_gradient2(
+    low = "#3B6DBD",
+    mid = "white",
+    high = "#C84444",
+    midpoint = 0
+  ) +
+  ggplot2::labs(
+    title = paste(
+      "Cell Cycle Gene Differential Expression",
+      "Across PAM50 Subtypes"
+    ),
+    subtitle = paste(
+      "* FDR < 0.05 and |logFC| >= 1;",
+      "Reference: Luminal A"
+    ),
+    x = "Molecular Subtype Comparison",
+    y = "Cell Cycle Gene",
+    fill = "log2 Fold Change"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(
+    axis.text.x = ggplot2::element_text(
+      angle = 20,
+      hjust = 1
+    )
+  )
+
+print(p)
+```
+
+## 10.3 Compare the complete workflow with earlier results
+
+```{r step10-checkpoints}
+# Historical checkpoints from earlier analysis.
+# These are comparisons, not forced results.
+
+comparison_order <- c(
+  "Basal_vs_LumA",
+  "LumB_vs_LumA",
+  "Her2_vs_LumA"
+)
+
+checkpoints <- data.frame(
+  Metric = c(
+    "Raw samples",
+    "Raw genes",
+    "Filtered genes",
+    "Basal DEGs",
+    "LumB DEGs",
+    "Her2 DEGs",
+    "Basal cell-cycle DEGs",
+    "LumB cell-cycle DEGs",
+    "Her2 cell-cycle DEGs",
+    "Basal GO terms",
+    "LumB GO terms",
+    "Her2 GO terms",
+    "Basal KEGG pathways",
+    "LumB KEGG pathways",
+    "Her2 KEGG pathways",
+    "Valid survival patients",
+    "Death events"
+  ),
+  Earlier_Observed = c(
+    584,
+    60660,
+    26758,
+    6159,
+    1415,
+    3511,
+    356,
+    155,
+    185,
+    367,
+    336,
+    267,
+    24,
+    13,
+    21,
+    572,
+    67
+  ),
+  Recalculated = c(
+    ncol(counts),
+    nrow(counts),
+    nrow(dge),
+    deg_summary$Selected[
+      match(
+        comparison_order,
+        deg_summary$Comparison
+      )
+    ],
+    cc_summary$CellCycle_Selected[
+      match(
+        comparison_order,
+        cc_summary$Comparison
+      )
+    ],
+    enrich_summary$GO_BP_Terms[
+      match(
+        comparison_order,
+        enrich_summary$Comparison
+      )
+    ],
+    enrich_summary$KEGG_Pathways[
+      match(
+        comparison_order,
+        enrich_summary$Comparison
+      )
+    ],
+    nrow(surv_dat),
+    sum(surv_dat$event == 1)
+  )
+)
+
+# Identify differences requiring investigation.
+checkpoints$Status <- ifelse(
+  is.na(checkpoints$Recalculated),
+  "Unavailable",
+  ifelse(
+    checkpoints$Earlier_Observed ==
+      checkpoints$Recalculated,
+    "Match",
+    "Review"
+  )
+)
+
+write_table(
+  checkpoints,
+  10,
+  "Historical_Checkpoint_Comparison.csv"
+)
+
+print(
+  show_table(
+    checkpoints,
+    "Earlier Results Versus Complete Workflow"
+  )
+)
+```
+
+## 10.4 Assess pathological stage completeness
+
+```{r step10-optional-stage-check}
+# Standardise pathological stage into broad groups.
+standardise_stage <- function(x) {
+
+  x <- tolower(
+    trimws(as.character(x))
+  )
+
+  x <- sub(
+    "^stage[[:space:]]*",
+    "",
+    x
+  )
+
+  ifelse(
+    grepl("^iv", x),
+    "IV",
+    ifelse(
+      grepl("^iii", x),
+      "III",
+      ifelse(
+        grepl("^ii", x),
+        "II",
+        ifelse(
+          grepl("^i", x),
+          "I",
+          NA_character_
+        )
+      )
+    )
+  )
+}
+
+surv_dat$stage_group <- standardise_stage(
+  surv_dat$stage
+)
+
+stage_complete <- (
+  !is.na(surv_dat$stage_group) &
+    is.finite(surv_dat$age_years)
+)
+
+cat(
+  "Stage- and age-complete survival cases:",
+  sum(stage_complete),
+  "of",
+  nrow(surv_dat),
+  "\n"
+)
+
+stage_table <- as.data.frame(
+  table(
+    Stage = surv_dat$stage_group[stage_complete],
+    Event = surv_dat$event[stage_complete]
+  )
+)
+
+print(
+  show_table(
+    stage_table,
+    "Clinical Stage and Survival Events"
+  )
+)
+
+cat(
+  "A stage-adjusted sensitivity model is not ",
+  "automatically fitted. Review missingness, ",
+  "stage-specific event counts and coding ",
+  "completeness before adding parameters.\n"
+)
+```
+
+## 10.5 Export reproducibility evidence
+
+```{r step10-manifest}
+# Find all output files from Steps 1-10.
+result_files <- list.files(
+  out_root,
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+# Remove directories from the file list.
+result_files <- result_files[
+  file.info(result_files)$isdir %in% FALSE
+]
+
+# Avoid hashing an older manifest itself.
+result_files <- result_files[
+  !grepl(
+    "Export_Manifest\\.csv$",
+    result_files
+  )
+]
+
+# Build the output manifest.
+manifest <- data.frame(
+  File = substring(
+    gsub("\\\\", "/", result_files),
+    nchar(
+      gsub("\\\\", "/", out_root)
+    ) + 2L
+  ),
+  Bytes = file.info(result_files)$size,
+  MD5 = unname(
+    tools::md5sum(result_files)
+  ),
+  stringsAsFactors = FALSE
+)
+
+write_table(
+  manifest,
+  10,
+  "Export_Manifest.csv"
+)
+
+# Save installed package and R session information.
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    step_dir(10),
+    "Session_Information.txt"
+  )
+)
+
+cat(
+  "Files exported:", nrow(manifest),
+  "\nOutput directory:", out_root,
+  "\n"
+)
+```
+
+# Final Scientific Conclusions
+
+## Differential expression
+
+The analysis evaluates transcriptional differences
+between molecular subtypes of breast cancer using
+TCGA-BRCA primary tumour RNA-seq data.
+
+The limma-voom framework identifies genes meeting
+the defined statistical and expression thresholds.
+
+Differences in gene expression provide evidence
+of molecular heterogeneity among PAM50 subtypes.
+
+## Cell cycle-related transcription
+
+Cell cycle gene annotation and pathway enrichment
+identify subtype-associated differences involving
+mitotic division, chromosome segregation, DNA
+replication and checkpoint-related processes.
+
+These findings require direction-specific
+interpretation using the original log2 fold
+changes of contributing genes.
+
+## Prognostic significance
+
+Kaplan-Meier and Cox regression evaluate the
+association between selected cell cycle gene
+expression and overall survival.
+
+In the previously completed analysis, none of
+the six genes remained significant after
+multiple-testing correction, and none showed
+a statistically significant association in
+age- and PAM50-adjusted Cox regression.
+
+Therefore, these analyses do not establish
+independent prognostic biomarkers.
+
+## Research limitations
+
+- The analysis is observational.
+- Molecular subtype groups have unequal sample sizes.
+- The survival cohort contains relatively few death events.
+- Clinical covariates may be incomplete.
+- Bulk RNA-seq contains mixed cell populations.
+- Gene Ontology terms are biologically overlapping.
+- Gene selection and survival assessment use the same cohort.
+- External validation has not been performed.
+- Pathway enrichment does not prove pathway activation.
+- Non-significant results do not prove that biological
+  associations are absent.
+
+# Reproducibility and Scientific Methods
+
+The study uses the following established
+computational approaches:
+
+- edgeR for RNA-seq filtering and normalisation.
+- limma-voom for differential expression.
+- Benjamini-Hochberg correction for multiple testing.
+- Gene Ontology and KEGG for functional enrichment.
+- Kaplan-Meier methods for censored survival data.
+- Cox regression for continuous-expression associations.
+- Schoenfeld residual tests for proportional hazards.
+- R Markdown for reproducible research reporting.
+
+## Method References
+
+edgeR:
+https://bioconductor.org/packages/release/bioc/html/edgeR.html
+
+limma:
+https://bioconductor.org/packages/release/bioc/html/limma.html
+
+clusterProfiler:
+https://bioconductor.org/packages/release/bioc/html/clusterProfiler.html
+
+survival:
+https://cran.r-project.org/package=survival
+
+TCGA/GDC:
+https://portal.gdc.cancer.gov/
+
+```{r final-session-info}
+sessionInfo()
+```
